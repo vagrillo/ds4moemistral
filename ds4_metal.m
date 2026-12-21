@@ -55399,17 +55399,22 @@ int ds4_gpu_m5_attn_nope_mqa_tensor(
 int ds4_gpu_m5_moe_router_tensor(
         ds4_gpu_tensor *top_idx, ds4_gpu_tensor *top_w, const ds4_gpu_tensor *logits,
         const void *model_map, uint64_t model_size, uint64_t bias_offset,
-        uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
-        bool bias_logit, float routed_scale) {
+        uint32_t n_tokens, uint32_t n_experts, uint32_t native_k, uint32_t slots,
+        bool bias_logit, float routed_scale,
+        float expand_threshold, float expand_decay_start, float expand_decay_end,
+        ds4_gpu_tensor *used) {
+    /* The engine refuses --moe-expand on Metal before any graph runs. */
+    (void)expand_threshold; (void)expand_decay_start; (void)expand_decay_end;
+    if (slots != native_k || used) return 0;
     struct { uint32_t n_tokens, n_experts, top_k, bias_logit; float routed_scale; } args = {
-        n_tokens, n_experts, top_k, bias_logit ? 1u : 0u, routed_scale
+        n_tokens, n_experts, native_k, bias_logit ? 1u : 0u, routed_scale
     };
     qwen4_bind b[4];
-    if (n_tokens == 0 || n_experts == 0 || n_experts > 512 || top_k > n_experts || top_k == 0 || top_k > 16u ||
+    if (n_tokens == 0 || n_experts == 0 || n_experts > 512 || native_k > n_experts || native_k == 0 || native_k > 16u ||
         !qwen4_bind_tensor(&b[0], logits, (uint64_t)n_tokens * n_experts * sizeof(float), "m5 router logits") ||
         !qwen4_bind_weight(&b[1], model_map, model_size, bias_offset, (uint64_t)n_experts * sizeof(float), "m5 router bias") ||
-        !qwen4_bind_tensor(&b[2], top_idx, (uint64_t)n_tokens * top_k * sizeof(int32_t), "m5 router top_idx") ||
-        !qwen4_bind_tensor(&b[3], top_w, (uint64_t)n_tokens * top_k * sizeof(float), "m5 router top_w")) {
+        !qwen4_bind_tensor(&b[2], top_idx, (uint64_t)n_tokens * native_k * sizeof(int32_t), "m5 router top_idx") ||
+        !qwen4_bind_tensor(&b[3], top_w, (uint64_t)n_tokens * native_k * sizeof(float), "m5 router top_w")) {
         return 0;
     }
     return m5_dispatch(M5_K_MOE_ROUTER, &args, sizeof(args), b, 4,

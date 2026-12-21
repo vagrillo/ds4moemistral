@@ -2,6 +2,7 @@
 #include "ds4_tool_text.h"
 #include "ds4_distributed.h"
 #include "ds4_gpu_args.h"
+#include "ds4_moe_expand.h"
 #include "ds4_help.h"
 #include "ds4_kvstore.h"
 #include "ds4_prompt_prefix.h"
@@ -926,6 +927,8 @@ static agent_config parse_options(int argc, char **argv) {
             c.chdir_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--quality")) {
             c.engine.quality = true;
+        } else if (ds4_moe_expand_option(argc, argv, &i, &c.engine.moe_expand, "ds4-agent")) {
+            /* Expert-budget expansion of the Mistral 5 router. */
         } else if (!strcmp(arg, "--ngrams-in-ram")) {
             c.engine.ngrams_in_ram = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {

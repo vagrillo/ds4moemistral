@@ -2,6 +2,16 @@
   <img src="logo.svg" alt="DwarfStar logo" width="220">
 </p>
 
+> [!NOTE]
+> **This fork** adds `--moe-expand`: a training-free, inference-only
+> expert-budget expansion of the Mistral 5 MoE router on CUDA (with an exact
+> CPU reference path). Every MoE layer by default keeps its native top-10
+> routes and admits further ranked experts while their score stays above a
+> fraction (0.80) of the last kept score. Run `ds4 --help` for the options,
+> read [moeexpansion.md](moeexpansion.md) for the design, and
+> `tests/test_mistral5_parity.py` for the parity suite. Everything else tracks
+> upstream [antirez/ds4](https://github.com/antirez/ds4).
+
 **DwarfStar** aims to be the best way to run a few excellent large
 language models on consumer hardware (that is, hardware that people
 can actually own). To reach this goal, we are building

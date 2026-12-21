@@ -1077,6 +1077,139 @@ def test_mtp_speculative_parity(tmp: str) -> None:
         print(f"[PASS] mtp_speculative_parity ({label}): CPU==CPU+MTP, GPU==GPU+MTP, SSD==SSD+MTP ({len(p_cpu.stdout.strip())} bytes)")
 
 
+def test_moe_expand_parity(tmp: str) -> None:
+    """The expanded expert budget (--moe-expand, CUDA only). Every forward path
+    must match the CPU reference run with the same expansion, a threshold that
+    admits nothing must leave the native CUDA logits untouched bit for bit,
+    SSD streaming must equal the resident run, and MTP must not change the text."""
+    gpu_flag = detect_gpu_flag()
+    if gpu_flag != "--cuda":
+        print("[SKIP] moe_expand_parity (CUDA only)")
+        return
+    lock_env = {"DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")}
+    seq8 = [1, 65, 66, 67, 68, 69, 70, 71]
+    tok_csv = ",".join(str(t) for t in seq8)
+    V, T = 1024, len(seq8)
+    f32_tol = 3e-4
+    # The Mini fixture routes 4 of its 16 experts on two MoE blocks. Ten more
+    # candidates mirror the Nano budget.
+    expand = ["--moe-expand", "--moe-expand-budget", "14"]
+    chunks = ("8", "3", "2", "1")   # batched, a two-row verify graph, single tokens
+
+    def forward(gguf: str, backend: str, opts: list[str], chunk: int, out: str, ids=None):
+        p = run([DS4_BIN, backend, "-m", gguf, "--first-token-test", "-p", "Hi", *opts],
+                env={**lock_env, "DS4_M5_FT_TOKENS": ",".join(map(str, ids or seq8)),
+                     "DS4_M5_FT_OUT": out, "DS4_M5_FT_CHUNK": str(chunk), "NVIDIA_TF32_OVERRIDE": "0"},
+                binary=True)
+        m = re.search(rb"MoE experts per token: ([0-9.]+)", p.stderr)
+        return load_f32(out), (float(m.group(1)) if m else None)
+
+    def close_to(cpu, got, exact: bool, min_cos: float) -> None:
+        assert len(got) == len(cpu), (len(got), len(cpu))
+        for t in range(len(cpu) // V):
+            c, g = cpu[t * V:(t + 1) * V], got[t * V:(t + 1) * V]
+            # The Q8 dense and MXFP4 products quantize activations on CUDA, which
+            # can also decide a candidate at the threshold the other way. The F32
+            # fixtures cover the router itself exactly.
+            assert cosine(c, g) >= min_cos, (label, t, cosine(c, g))
+            if exact:
+                assert max(abs(a - b) for a, b in zip(c, g)) <= f32_tol, (label, t)
+                assert max(range(V), key=lambda i: c[i]) == max(range(V), key=lambda i: g[i]), (label, t)
+
+    cases = [
+        ("m5_moe_expand_f32", "f32", None, "score", False),
+        ("m5_moe_expand_f32_dsa", "f32", None, "logit", True),
+        ("m5_moe_expand_mxfp4", "f32", "mxfp4", "score", False),
+        ("m5_moe_expand_mixed", "f32", "mxfp4-q2_k", "score", True),
+        ("m5_moe_expand_iq2", "q8_0", "iq2_xxs", "logit", True),
+        ("m5_moe_expand_q8_mxfp4", "q8_0", "mxfp4", "score", False),
+    ]
+    for label, quant, exp_quant, bias_space, with_dsa in cases:
+        gguf = os.path.join(tmp, f"{label}.gguf")
+        conv = [sys.executable, CONVERTER, "--synthetic-mini", "--out", gguf,
+                "--quant", quant, "--bias-space", bias_space]
+        if exp_quant:
+            conv += ["--expert-quant", exp_quant]
+        if with_dsa:
+            conv += ["--with-dsa"]
+        run(conv)
+        # Like the native parity test: CUDA rounds activations for the Q8 dense
+        # and packed MXFP4 products, so only F32 runs are compared exactly.
+        exact = quant == "f32" and exp_quant != "mxfp4-q2_k"
+        min_cos = 0.95 if quant == "q8_0" else 0.999
+        base = ["--quality"] if exp_quant == "mxfp4-q2_k" else []   # the grouped float path
+
+        native = {}
+        for ch in chunks:
+            native[ch], experts = forward(gguf, "--cuda", base, ch, os.path.join(tmp, "native.bin"))
+            assert experts is None, "a native router must not report expanded layers"
+
+        for threshold, layers in (("0", "2"), ("0.9", None), ("1.0", None)):
+            opts = [*base, *expand, "--moe-expand-threshold", threshold]
+            if layers:
+                opts += ["--moe-expand-layers", layers]
+            cpu, cpu_experts = forward(gguf, "--cpu", opts, 8, os.path.join(tmp, "cpu.bin"))
+            assert cpu_experts is not None and cpu_experts >= 4.0, cpu_experts
+            if threshold == "1.0":
+                assert cpu_experts == 4.0, cpu_experts        # nothing is admitted
+            for ch in chunks:
+                got, gpu_experts = forward(gguf, "--cuda", opts, ch, os.path.join(tmp, "gpu.bin"))
+                # Q8 dense weights move the router logits on CUDA, so a candidate
+                # right at the threshold can be decided either way.
+                slack = 0.01 if quant == "f32" else 0.5
+                assert gpu_experts is not None and abs(gpu_experts - cpu_experts) <= slack, (label, ch, gpu_experts, cpu_experts)
+                if threshold == "1.0":
+                    assert got == native[ch], f"{label} chunk={ch}: a threshold of 1 changed the native logits"
+                else:
+                    close_to(cpu, got, exact, min_cos)
+            print(f"[PASS] moe_expand {label} threshold={threshold}: CUDA == CPU on chunks {chunks}, "
+                  f"{cpu_experts:.3f} experts/token")
+
+        if exp_quant == "mxfp4-q2_k":
+            # The production path: the packed up product beside the grouped one.
+            opts = expand + ["--moe-expand-threshold", "0.5", "--moe-expand-layers", "2"]
+            cpu, _ = forward(gguf, "--cpu", opts, 8, os.path.join(tmp, "cpu.bin"))
+            got, experts = forward(gguf, "--cuda", opts, 8, os.path.join(tmp, "gpu.bin"))
+            close_to(cpu, got, False, 0.999)
+            assert experts > 4.0, experts
+            print(f"[PASS] moe_expand {label} without --quality: CUDA ~ CPU, {experts:.3f} experts/token")
+
+        if label in ("m5_moe_expand_mixed", "m5_moe_expand_q8_mxfp4"):
+            # A full expert tile with two of the 16 experts cached, partial tiles,
+            # and a short tail. Streamed routes must equal the resident ones.
+            ids = [1] + [65 + i % 23 for i in range(195)]
+            opts = [*base, *expand, "--moe-expand-threshold", "0.5", "--moe-expand-layers", "2"]
+            ssd = ["--ssd-streaming", "--ssd-streaming-cache-experts", "19"]
+            resident, _ = forward(gguf, "--cuda", opts, 97, os.path.join(tmp, "res.bin"), ids)
+            streamed, _ = forward(gguf, "--cuda", [*ssd, *opts], 97, os.path.join(tmp, "ssd.bin"), ids)
+            assert len(resident) == V * len(ids) and streamed == resident, label
+            print(f"[PASS] moe_expand SSD streaming ({label}): streamed == resident")
+
+    # Text: the CPU reference, CUDA, and CUDA with the MTP predictor agree.
+    gguf = os.path.join(tmp, "m5_moe_expand_mtp.gguf")
+    run([sys.executable, CONVERTER, "--synthetic-mini", "--out", gguf, "--quant", "f32",
+         "--bias-space", "logit", "--with-dsa", "--with-moe-mtp"])
+    opts = expand + ["--moe-expand-threshold", "0.5"]
+    base = ["-m", gguf, "-p", "Hello world", "--nothink", "-n", "12", "--temp", "0", "--ctx", "64"]
+    p_cpu = run([DS4_BIN, "--cpu", *opts, *base], env=lock_env, binary=True)
+    p_gpu = run([DS4_BIN, gpu_flag, *opts, *base], env=lock_env, binary=True)
+    p_mtp = run([DS4_BIN, gpu_flag, "--mtp-timing", *opts, *base], env=lock_env, binary=True)
+    assert b"MoE experts per token:" in p_gpu.stderr, p_gpu.stderr
+    assert p_cpu.stdout == p_gpu.stdout == p_mtp.stdout, (
+        f"expanded generation mismatch:\nCPU: {p_cpu.stdout!r}\nGPU: {p_gpu.stdout!r}\nMTP: {p_mtp.stdout!r}")
+    assert b"Mistral 5 MTP stats: cycles=" in p_mtp.stderr
+    print(f"[PASS] moe_expand generation with MTP: CPU == CUDA == CUDA+MTP ({len(p_gpu.stdout.strip())} bytes)")
+
+    # The engine refuses what the CUDA router cannot run.
+    gguf = os.path.join(tmp, "m5_moe_expand_f32.gguf")
+    for bad in (["--moe-expand-budget", "4"], ["--moe-expand-budget", "17"], ["--moe-expand-layers", "3"]):
+        p = subprocess.run([DS4_BIN, gpu_flag, "-m", gguf, *expand, *bad], env=lock_env, capture_output=True)
+        assert p.returncode != 0 and b"--moe-expand needs Mistral 5" in p.stderr, (bad, p.stderr)
+    p = subprocess.run([DS4_BIN, "--moe-expand-threshold", "1.5", "-m", gguf], capture_output=True)
+    assert p.returncode != 0 and b"--moe-expand-threshold" in p.stderr, p.stderr
+    print("[PASS] moe_expand refuses a budget at or below K, above the experts, too many layers, a bad threshold")
+
+
 def _write_rgb_png(path: str, width: int, height: int, pattern: str) -> None:
     """Write a minimal valid 8-bit RGB PNG using only Python stdlib (zlib + struct)."""
     import zlib
@@ -1341,6 +1474,7 @@ def main() -> None:
         test_ssd_read_ahead(tmp)
         test_server_and_snapshot_roundtrip(tmp)
         test_mtp_speculative_parity(tmp)
+        test_moe_expand_parity(tmp)
         test_vision_multimodal_parity(tmp)
         test_invalid_vision_outputs(tmp)
         test_tensor_parallel_parity(tmp)

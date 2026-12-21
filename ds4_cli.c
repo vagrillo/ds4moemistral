@@ -1,6 +1,7 @@
 #include "ds4.h"
 #include "ds4_distributed.h"
 #include "ds4_gpu_args.h"
+#include "ds4_moe_expand.h"
 #include "ds4_tp.h"
 #include "ds4_help.h"
 #include "ds4_prompt_prefix.h"
@@ -730,6 +731,7 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg,
             "ds4: prefill: %.2f t/s, generation: %.2f t/s\n",
             prefill_s > 0.0 ? (double)prompt->len / prefill_s : 0.0,
             decode_s > 0.0 ? (double)generated / decode_s : 0.0);
+    ds4_session_log_moe_experts(session);
 
     ds4_session_free(session);
     return 0;
@@ -1233,6 +1235,10 @@ static int run_perplexity_file(ds4_engine *engine, const cli_config *cfg) {
     const double avg_nll = nll / (double)scored;
     printf("tokens=%d scored=%d nll=%.9f avg_nll=%.9f ppl=%.9f\n",
            tokens.len, scored, nll, avg_nll, exp(avg_nll));
+    ds4_moe_expand_stats st;
+    if (ds4_session_moe_expand_stats(session, &st))
+        printf("moe_experts_per_token=%.4f expanded_layers=%u moe_experts_per_token_all=%.4f\n",
+               st.expanded, st.n_expanded, st.all);
 
     ds4_session_free(session);
     ds4_tokens_free(&tokens);
@@ -1807,6 +1813,7 @@ static int chat_generate(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
             "ds4: prefill: %.2f t/s, generation: %.2f t/s\n",
             prefill_s > 0.0 ? (double)suffix / prefill_s : 0.0,
             decode_s > 0.0 ? (double)generated / decode_s : 0.0);
+    ds4_session_log_moe_experts(chat->session);
     return 0;
 }
 
@@ -2196,6 +2203,8 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.seed = parse_u64(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--quality")) {
             c.engine.quality = true;
+        } else if (ds4_moe_expand_option(argc, argv, &i, &c.engine.moe_expand, "ds4")) {
+            /* Expert-budget expansion of the Mistral 5 router. */
         } else if (!strcmp(arg, "--ngrams-in-ram")) {
             c.engine.ngrams_in_ram = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {

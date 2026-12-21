@@ -2,6 +2,7 @@
 #include "ds4_tool_text.h"
 #include "ds4_distributed.h"
 #include "ds4_gpu_args.h"
+#include "ds4_moe_expand.h"
 #include "ds4_help.h"
 #include "ds4_kvstore.h"
 #include "ds4_tp.h"
@@ -15820,6 +15821,8 @@ static server_config parse_options(int argc, char **argv) {
             c.tool_memory_max_ids = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--quality")) {
             c.engine.quality = true;
+        } else if (ds4_moe_expand_option(argc, argv, &i, &c.engine.moe_expand, "ds4-server")) {
+            /* Expert-budget expansion of the Mistral 5 router. */
         } else if (!strcmp(arg, "--ngrams-in-ram")) {
             c.engine.ngrams_in_ram = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {

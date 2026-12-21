@@ -828,21 +828,42 @@ __global__ void attn_merge_kernel(float *out, const float *parts) {
     out[row * 256 + d] = den > 0 ? val / den : 0;
 }
 
-/* 13. Parallel MoE router: 256 threads/token, exact tie-breaking (e < best_e) */
+/* 13. Parallel MoE router: 256 threads/token, exact tie-breaking (e < best_e).
+ * With more than K slots per token the block ranks `slots` experts instead.
+ * The first K always run with their router weight. A later one joins while
+ * its selection score is above threshold * score(K), keeping its router
+ * weight times a factor that decays linearly with its rank. The active
+ * weights keep their native sum, and a token that added nothing keeps the
+ * native weights bit for bit. */
+struct m5_moe_expand {
+    float threshold, decay_start, decay_end;
+};
+
+/* Influence of the expert added at `rank` (K <= rank < budget): linear from
+ * decay_start at rank K to decay_end at the last slot. */
+static __device__ __forceinline__ float m5_expand_decay(uint32_t rank, uint32_t K, uint32_t budget,
+                                                        float decay_start, float decay_end) {
+    if (rank == K || budget == K + 1u) return decay_start;
+    if (rank + 1u == budget) return decay_end;
+    return decay_start + (decay_end - decay_start) * (float)(rank - K) / (float)(budget - K - 1u);
+}
+
 __global__ void moe_router_kernel(int32_t *top_idx, float *top_w,
         const float *logits, const float *bias,
-        uint32_t T, uint32_t NE, uint32_t K, bool bias_logit, float routed_scale) {
+        uint32_t T, uint32_t NE, uint32_t K, uint32_t slots, bool bias_logit, float routed_scale,
+        m5_moe_expand expand, unsigned long long *used) {
     const uint32_t t = blockIdx.x;
     if (t >= T) return;
     const uint32_t tid = threadIdx.x;
     const float *lt = logits + (uint64_t)t * NE;
-    int32_t *idx_t = top_idx + (uint64_t)t * K;
-    float *w_t = top_w + (uint64_t)t * K;
+    int32_t *idx_t = top_idx + (uint64_t)t * slots;
+    float *w_t = top_w + (uint64_t)t * slots;
 
     __shared__ float sh_sc[512];
     __shared__ float sh_v[8];
     __shared__ uint32_t sh_i[8];
-    __shared__ uint32_t picked_idx[16];
+    __shared__ uint32_t picked_idx[32];
+    __shared__ float picked_sc[32];
 
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5u;
@@ -857,7 +878,7 @@ __global__ void moe_router_kernel(int32_t *top_idx, float *top_w,
         __syncthreads();
     }
 
-    for (uint32_t k = 0; k < K; k++) {
+    for (uint32_t k = 0; k < slots; k++) {
         float best = -3.402823466e+38f;
         uint32_t best_e = 0xffffffffu;
         if (use_sh) {
@@ -867,9 +888,9 @@ __global__ void moe_router_kernel(int32_t *top_idx, float *top_w,
             }
         } else {
             for (uint32_t e = tid; e < NE; e += blockDim.x) {
-                bool used = false;
-                for (uint32_t u = 0; u < k; u++) { if (picked_idx[u] == e) { used = true; break; } }
-                if (used) continue;
+                bool used_e = false;
+                for (uint32_t u = 0; u < k; u++) { if (picked_idx[u] == e) { used_e = true; break; } }
+                if (used_e) continue;
                 const float lv = lt[e];
                 const float s = (bias_logit ? lv : sigmoidf(lv)) + bias[e];
                 if (s > best || (s == best && e < best_e)) { best = s; best_e = e; }
@@ -897,28 +918,37 @@ __global__ void moe_router_kernel(int32_t *top_idx, float *top_w,
                 if (ov > bv || (ov == bv && oi < be)) { bv = ov; be = oi; }
             }
             picked_idx[k] = be;
+            picked_sc[k] = bv;
             if (use_sh && be < NE) sh_sc[be] = -3.402823466e+38f;
         }
         __syncthreads();
     }
 
     if (tid == 0) {
-        float ls[16];
+        float ls[32];
         float mx = -3.402823466e+38f;
         for (uint32_t k = 0; k < K; k++) {
             ls[k] = logsigmoidf(lt[picked_idx[k]]);
             if (ls[k] > mx) mx = ls[k];
         }
+        for (uint32_t k = K; k < slots; k++) ls[k] = logsigmoidf(lt[picked_idx[k]]);
+        /* The candidates are ranked, so admission stops at the first miss. */
+        uint32_t n = K;
+        while (n < slots && picked_sc[n] > picked_sc[K - 1u] * expand.threshold) n++;
         float denom = 0.0f;
-        for (uint32_t k = 0; k < K; k++) {
-            ls[k] = expf(ls[k] - mx);
+        for (uint32_t k = 0; k < n; k++) {
+            /* The core keeps its native normalization. An added expert could
+             * only overflow a core of vanishing sigmoid, where it dominates. */
+            ls[k] = expf(k < K ? ls[k] - mx : fminf(ls[k] - mx, 80.0f));
+            if (k >= K) ls[k] *= m5_expand_decay(k, K, slots, expand.decay_start, expand.decay_end);
             denom += ls[k];
         }
         const float mult = denom > 0.0f ? (routed_scale / denom) : 0.0f;
-        for (uint32_t k = 0; k < K; k++) {
-            idx_t[k] = (int32_t)picked_idx[k];
-            w_t[k] = ls[k] * mult;
+        for (uint32_t k = 0; k < slots; k++) {
+            idx_t[k] = k < n ? (int32_t)picked_idx[k] : -1;
+            w_t[k] = k < n ? ls[k] * mult : 0.0f;
         }
+        if (used) atomicAdd(used, (unsigned long long)n);
     }
 }
 
@@ -1606,17 +1636,23 @@ extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
 extern "C" int ds4_gpu_m5_moe_router_tensor(
         ds4_gpu_tensor *top_idx, ds4_gpu_tensor *top_w, const ds4_gpu_tensor *logits,
         const void *model_map, uint64_t model_size, uint64_t bias_offset,
-        uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
-        bool bias_logit, float routed_scale) {
-    if (!n_tokens || !n_experts || !top_k || top_k > 16u) return 0;
-    if (!m5_gpu::has_bytes(top_idx, (uint64_t)n_tokens * top_k * sizeof(int32_t)) ||
-        !m5_gpu::has_bytes(top_w, (uint64_t)n_tokens * top_k * sizeof(float)) ||
-        !m5_gpu::has_bytes(logits, (uint64_t)n_tokens * n_experts * sizeof(float))) return 0;
+        uint32_t n_tokens, uint32_t n_experts, uint32_t native_k, uint32_t slots,
+        bool bias_logit, float routed_scale,
+        float expand_threshold, float expand_decay_start, float expand_decay_end,
+        ds4_gpu_tensor *used) {
+    if (slots < native_k || slots > 32u) return 0;
+    m5_gpu::m5_moe_expand ex{expand_threshold, expand_decay_start, expand_decay_end};
+    if (!n_tokens || !n_experts || !native_k || native_k > 16u) return 0;
+    if (!m5_gpu::has_bytes(top_idx, (uint64_t)n_tokens * slots * sizeof(int32_t)) ||
+        !m5_gpu::has_bytes(top_w, (uint64_t)n_tokens * slots * sizeof(float)) ||
+        !m5_gpu::has_bytes(logits, (uint64_t)n_tokens * n_experts * sizeof(float)) ||
+        (used && !m5_gpu::has_bytes(used, sizeof(uint64_t)))) return 0;
     const float *bias = (const float *)m5_gpu::weight_ptr(model_map, model_size, bias_offset, (uint64_t)n_experts * sizeof(float));
     if (!bias) return 0;
     m5_gpu::moe_router_kernel<<<n_tokens, 256, 0, cuda_decode_stream()>>>(
         (int32_t *)top_idx->ptr, (float *)top_w->ptr, (const float *)logits->ptr, bias,
-        n_tokens, n_experts, top_k, bias_logit, routed_scale);
+        n_tokens, n_experts, native_k, slots, bias_logit, routed_scale, ex,
+        used ? (unsigned long long *)used->ptr : NULL);
     return m5_gpu::ok_launch("Mistral 5 moe_router");
 }
 

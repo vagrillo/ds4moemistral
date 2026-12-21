@@ -1149,6 +1149,8 @@ typedef struct {
 typedef struct {
     uint32_t n_blocks;
     ds4_mistral5_block block[DS4_MAX_LAYER];
+    uint32_t n_moe;
+    uint32_t moe_ordinal[DS4_MAX_LAYER]; /* Position among the MoE blocks, or UINT32_MAX. */
     uint32_t wide_residual_count;
     float    wide_residual_max_forget;
     uint32_t gdp_qk_head;
@@ -1165,6 +1167,13 @@ typedef struct {
     uint32_t dsa_n_head;
     uint32_t dsa_head_dim;
     uint32_t dsa_top_k;
+    /* --moe-expand: the MoE blocks from ordinal expand_first on route up to
+     * expand_budget experts. Off while expand_budget is zero. */
+    uint32_t expand_first;
+    uint32_t expand_budget;
+    float    expand_threshold;
+    float    expand_decay_start;
+    float    expand_decay_end;
 } ds4_mistral5_cfg;
 
 static ds4_mistral5_cfg g_ds4_m5;
@@ -1191,6 +1200,30 @@ static bool ds4_m5_is_dense_ffn(uint32_t il) {
 
 static bool ds4_m5_is_moe(uint32_t il) {
     return ds4_model_is_mistral5() && il < g_ds4_m5.n_blocks && g_ds4_m5.block[il].ffn == 'E';
+}
+
+/* Largest number of routes a token gets on an expanded layer. The SSD decode
+ * path keeps one bit per route. */
+#define DS4_M5_MAX_ROUTE 31u
+
+static bool ds4_m5_moe_expanded(uint32_t il) {
+    return g_ds4_m5.expand_budget > DS4_N_EXPERT_USED && ds4_m5_is_moe(il) &&
+           g_ds4_m5.moe_ordinal[il] >= g_ds4_m5.expand_first;
+}
+
+/* Route slots per token: a few are -1 on an expanded layer. */
+static uint32_t ds4_m5_route_slots(uint32_t il) {
+    return ds4_m5_moe_expanded(il) ? g_ds4_m5.expand_budget : DS4_N_EXPERT_USED;
+}
+
+/* MoE blocks with an expanded budget. */
+static uint32_t ds4_m5_expand_layers(void) {
+    return g_ds4_m5.expand_budget ? g_ds4_m5.n_moe - g_ds4_m5.expand_first : 0u;
+}
+
+/* Route slots every graph reserves for each token. */
+static uint32_t ds4_m5_route_capacity(void) {
+    return g_ds4_m5.expand_budget > DS4_N_EXPERT_USED ? g_ds4_m5.expand_budget : DS4_N_EXPERT_USED;
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -1316,7 +1349,7 @@ static ds4_context_memory mistral5_context_memory_estimate(uint32_t ctx, uint32_
     const uint64_t HT = g_ds4_m5.gdp_conv_kernel > 1u ? (uint64_t)(g_ds4_m5.gdp_conv_kernel - 1u) : 1u;
     const uint64_t LD = g_ds4_m5.expert_latent_dim;
     const uint64_t FE = DS4_N_FF_EXP, FD = DS4_N_FF_DENSE;
-    const uint64_t NE = DS4_N_EXPERT, K = DS4_N_EXPERT_USED;
+    const uint64_t NE = DS4_N_EXPERT, K = ds4_m5_route_capacity();
     const uint64_t MAX_Q = Q_DIM > QK_DIM ? Q_DIM : QK_DIM;
     const uint64_t MAX_K = KV_DIM > NH * QK_DIM ? KV_DIM : NH * QK_DIM;
     const uint64_t MAX_V = KV_DIM > NH * V_DIM ? KV_DIM : NH * V_DIM;
@@ -7990,6 +8023,10 @@ static void config_validate_mistral5_model(const ds4_model *m) {
         }
     }
     g_ds4_m5.n_blocks = n_blocks;
+    for (uint32_t il = 0; il < n_blocks; il++) {
+        g_ds4_m5.moe_ordinal[il] = UINT32_MAX;
+        if (g_ds4_m5.block[il].ffn == 'E') g_ds4_m5.moe_ordinal[il] = g_ds4_m5.n_moe++;
+    }
 
     config_expect_u32("block_count", required_u32(m, "mistral5.block_count"), DS4_N_LAYER);
     if (n_blocks != DS4_N_LAYER) {
@@ -64916,6 +64953,8 @@ typedef struct {
     float *snap_gdp_q_hist[DS4_MAX_LAYER];
     float *snap_gdp_k_hist[DS4_MAX_LAYER];
     float *snap_gdp_v_hist[DS4_MAX_LAYER];
+    uint64_t expand_used;             /* Routed experts and tokens of the expanded MoE blocks. */
+    uint64_t expand_rows;
 } mistral5_ref_state;
 
 static void mistral5_ref_state_init(mistral5_ref_state *st, uint32_t cap);
@@ -65018,6 +65057,9 @@ typedef struct {
     ds4_gpu_tensor **tp_in;
     ds4_gpu_tensor *tp_idx;         /* [T * K] local expert index or -1 */
     ds4_gpu_tensor *tp_w;           /* [T * K] local expert weight or 0 */
+    /* --moe-expand: the router counts the routes it kept on expanded blocks. */
+    ds4_gpu_tensor *expand_used;    /* one uint64 */
+    uint64_t        expand_rows;
     /* Optional embedded MTP predictor scratch + GDP rollback snapshot */
     ds4_gpu_tensor *mtp_h;          /* [2, E] last 1-2 trunk readout rows */
     ds4_gpu_tensor *mtp_e_raw;      /* [E] */
@@ -70430,6 +70472,7 @@ int ds4_engine_generate_argmax(
                     "ds4: prefill: %.2f t/s, generation: %.2f t/s\n",
                     (t_prefill1 - t_prefill0) > 0.0 ? (double)prompt->len / (t_prefill1 - t_prefill0) : 0.0,
                     (t_decode1 - t_decode0) > 0.0 ? (double)n_generated / (t_decode1 - t_decode0) : 0.0);
+            ds4_session_log_moe_experts(s);
             ds4_session_free(s);
             return rc;
         }
@@ -70507,6 +70550,7 @@ int ds4_engine_generate_argmax(
                 "ds4: prefill: %.2f t/s, generation: %.2f t/s\n",
                 (t_prefill1 - t_prefill0) > 0.0 ? (double)prompt->len / (t_prefill1 - t_prefill0) : 0.0,
                 (t_decode1 - t_decode0) > 0.0 ? (double)n_generated / (t_decode1 - t_decode0) : 0.0);
+        ds4_session_log_moe_experts(s);
         ds4_session_free(s);
         return rc;
     }
@@ -73788,26 +73832,40 @@ static void mistral5_ref_dense_ffn(const ds4_model *m, const ds4_layer_weights *
     free(h);
 }
 
-static void mistral5_ref_moe(const ds4_model *m, const ds4_layer_weights *l,
-                             const float *rx, const float *sx, float *out) {
+/* Influence of the expert added at `rank` (K <= rank < budget): linear from
+ * decay_start at rank K to decay_end at the last slot. */
+static float m5_expand_decay(uint32_t rank, uint32_t K, uint32_t budget,
+                             float decay_start, float decay_end) {
+    if (rank == K || budget == K + 1u) return decay_start;
+    if (rank + 1u == budget) return decay_end;
+    return decay_start + (decay_end - decay_start) * (float)(rank - K) / (float)(budget - K - 1u);
+}
+
+/* Routed experts of one MoE block. With `expand` the trailing candidates
+ * join the native top-K while their selection score is above threshold *
+ * score(K), with a decayed share of the router weight; the active weights
+ * keep their native sum. Returns the number of experts used. */
+static uint32_t mistral5_ref_moe(const ds4_model *m, const ds4_layer_weights *l,
+                                 const float *rx, const float *sx, float *out, bool expand) {
     const uint32_t E = DS4_N_EMBD, NE = DS4_N_EXPERT, K = DS4_N_EXPERT_USED;
     const uint32_t LD = g_ds4_m5.expert_latent_dim, FE = DS4_N_FF_EXP;
+    const uint32_t slots = expand ? g_ds4_m5.expand_budget : K;
     float *logits = xmalloc(NE * sizeof(float));
     qwen4_ref_matvec(m, l->ffn_gate_inp, rx, logits);
     const float *biases = qwen4_ref_f32(m, l->ffn_exp_probs_b);
 
-    uint32_t top_idx[DS4_MAX_EXPERT_USED];
-    float top_sc[DS4_MAX_EXPERT_USED];
-    for (uint32_t k = 0; k < K; k++) { top_idx[k] = UINT32_MAX; top_sc[k] = -FLT_MAX; }
+    uint32_t top_idx[32];
+    float top_sc[32];
+    for (uint32_t k = 0; k < slots; k++) { top_idx[k] = UINT32_MAX; top_sc[k] = -FLT_MAX; }
     for (uint32_t e = 0; e < NE; e++) {
         const float sc = (g_ds4_m5.router_bias_logit ? logits[e] : m5_sigmoidf(logits[e])) + biases[e];
-        uint32_t ins = K;
+        uint32_t ins = slots;
         while (ins > 0 && (sc > top_sc[ins - 1u] ||
                (sc == top_sc[ins - 1u] && e < top_idx[ins - 1u]))) {
             ins--;
         }
-        if (ins < K) {
-            for (uint32_t k = K - 1u; k > ins; k--) {
+        if (ins < slots) {
+            for (uint32_t k = slots - 1u; k > ins; k--) {
                 top_sc[k] = top_sc[k - 1u];
                 top_idx[k] = top_idx[k - 1u];
             }
@@ -73816,18 +73874,27 @@ static void mistral5_ref_moe(const ds4_model *m, const ds4_layer_weights *l,
         }
     }
 
-    float ls[DS4_MAX_EXPERT_USED], wts[DS4_MAX_EXPERT_USED];
+    float ls[32], wts[32];
     float mx = -FLT_MAX;
     for (uint32_t k = 0; k < K; k++) {
         ls[k] = m5_logsigmoidf(logits[top_idx[k]]);
         if (ls[k] > mx) mx = ls[k];
     }
+    for (uint32_t k = K; k < slots; k++) ls[k] = m5_logsigmoidf(logits[top_idx[k]]);
+    /* The candidates are ranked, so admission stops at the first miss. */
+    uint32_t used = K;
+    if (expand) {
+        const float limit = top_sc[K - 1u] * g_ds4_m5.expand_threshold;
+        while (used < slots && top_sc[used] > limit) used++;
+    }
     double denom = 0.0;
-    for (uint32_t k = 0; k < K; k++) {
-        wts[k] = expf(ls[k] - mx);
+    for (uint32_t k = 0; k < used; k++) {
+        wts[k] = expf(k < K ? ls[k] - mx : fminf(ls[k] - mx, 80.0f));
+        if (k >= K) wts[k] *= m5_expand_decay(k, K, slots, g_ds4_m5.expand_decay_start,
+                                              g_ds4_m5.expand_decay_end);
         denom += (double)wts[k];
     }
-    for (uint32_t k = 0; k < K; k++) {
+    for (uint32_t k = 0; k < used; k++) {
         wts[k] = (float)((double)g_ds4_m5.routed_scale * (double)wts[k] / denom);
     }
 
@@ -73839,7 +73906,7 @@ static void mistral5_ref_moe(const ds4_model *m, const ds4_layer_weights *l,
     float *sh_out = xmalloc(E * sizeof(float));
 
     qwen4_ref_matvec(m, l->m5_moe_down_proj, rx, latent);
-    for (uint32_t k = 0; k < K; k++) {
+    for (uint32_t k = 0; k < used; k++) {
         const uint32_t e = top_idx[k];
         qwen4_ref_matvec_rows(m, l->ffn_up_exps, (uint64_t)e * FE, FE, latent, h_e);
         m5_sqrelu_inplace(h_e, FE, g_ds4_m5.sqrelu_clamp);
@@ -73857,6 +73924,7 @@ static void mistral5_ref_moe(const ds4_model *m, const ds4_layer_weights *l,
 
     free(sh_out); free(y_e); free(h_e); free(routed_norm); free(routed_acc);
     free(latent); free(logits);
+    return used;
 }
 
 /* Some hosts build with fast-math, which can fold isfinite() to true. */
@@ -74435,7 +74503,9 @@ static void mistral5_ref_forward_token(const ds4_model *m, const ds4_weights *w,
             qwen4_ref_rms(rx, tmp, qwen4_ref_f32(m, l->m5_moe_sc_norm), E, DS4_RMS_EPS);
             m5_wr_read(tmp, R, qwen4_ref_f32(m, l->m5_ffn_read), WR, E);
             qwen4_ref_rms(normed, tmp, qwen4_ref_f32(m, l->ffn_norm), E, DS4_RMS_EPS);
-            mistral5_ref_moe(m, l, rx, normed, u);
+            const bool expand = ds4_m5_moe_expanded(il);
+            const uint32_t used = mistral5_ref_moe(m, l, rx, normed, u, expand);
+            if (expand) { st->expand_used += used; st->expand_rows++; }
             m5_wr_write(R, u, qwen4_ref_f32(m, l->m5_ffn_write),
                         qwen4_ref_f32(m, l->m5_ffn_retain), WR, E,
                         g_ds4_m5.wide_residual_max_forget);
@@ -74587,7 +74657,7 @@ static void mistral5_ref_mtp_predict(const ds4_model *m, const ds4_weights *w,
             mtp_l.ffn_down_exps    = w->m5_mtp_down_exps;
             mtp_l.ffn_up_shexp     = w->m5_mtp_up_shexp;
             mtp_l.ffn_down_shexp   = w->m5_mtp_down_shexp;
-            mistral5_ref_moe(m, &mtp_l, rx ? rx : xn, xn, y);
+            mistral5_ref_moe(m, &mtp_l, rx ? rx : xn, xn, y, false);
         } else {
             float *ffh = xmalloc(FD * sizeof(float));
             qwen4_ref_matvec(m, w->m5_mtp_ffn_up, xn, ffh);
@@ -74756,6 +74826,7 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     ds4_gpu_tensor_free(g->top_w);
     ds4_gpu_tensor_free(g->tp_idx);
     ds4_gpu_tensor_free(g->tp_w);
+    ds4_gpu_tensor_free(g->expand_used);
     ds4_gpu_tensor_free(g->latent);
     ds4_gpu_tensor_free(g->routed_acc);
     ds4_gpu_tensor_free(g->routed_norm);
@@ -75193,12 +75264,11 @@ static void *m5_ssd_decode_read(void *arg) {
     return NULL;
 }
 
-/* At most 2*K reads. Start both matrices together, do any cached
+/* At most two reads per route. Start both matrices together, do any cached
  * routes immediately, and use the incoming up matrices without waiting
  * for down. Always drain the readers, even on a failed GPU submission. */
 static bool m5_ssd_decode(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
-                          const m5_ssd_miss_job *jobs, uint32_t n) {
-    const uint32_t k = DS4_N_EXPERT_USED;
+                          const m5_ssd_miss_job *jobs, uint32_t n, uint32_t k) {
     const uint64_t up = g->ssd_up_exp_bytes, dn = g->ssd_dn_exp_bytes;
 #ifdef __APPLE__
     uint8_t *u = ds4_gpu_tensor_contents(g->ssd_up_pool);
@@ -75208,7 +75278,7 @@ static bool m5_ssd_decode(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
     if (!m5_ssd_stage_reserve(g, n)) return false;
     uint8_t *u = g->ssd_stage_buf, *d = u + n * (up + M5_SSD_ALIGN);
 #endif
-    m5_ssd_read reads[2][DS4_MAX_EXPERT_USED];
+    m5_ssd_read reads[2][DS4_M5_MAX_ROUTE];
     uint32_t missing = 0;
     for (uint32_t j = 0; j < n; j++) {
         missing |= 1u << jobs[j].route;
@@ -75246,7 +75316,7 @@ static bool m5_ssd_decode(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
     return ok;
 }
 
-/* Populate GPU LRU expert cache slots for layer `il` given `top_idx[T*K]`,
+/* Populate GPU LRU expert cache slots for layer `il` given its routes,
  * then upload the slot indices into `g->ssd_slots_gpu`.
  * `top_idx` must already be populated in `g->ssd_top_idx_host` before calling. */
 static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
@@ -75256,7 +75326,7 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
     (void)ahead;
 #endif
     const double t0 = m5_now_ms();
-    const uint32_t K = DS4_N_EXPERT_USED;
+    const uint32_t K = ds4_m5_route_slots(il);
     const uint32_t NE = DS4_N_EXPERT;
     const uint32_t total = T * K;
     const uint32_t tp_low = NE / 2u;
@@ -75338,8 +75408,8 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
     }
 
     if (ok && T >= 64) m5_ssd_retain_hot(g, layer_map, counts, NE);
-    if (ok && n_miss && T == 1 && up_done && g->tp_world <= 1 && K <= DS4_MAX_EXPERT_USED) {
-        ok = m5_ssd_decode(g, l, misses, n_miss);
+    if (ok && n_miss && T == 1 && up_done && g->tp_world <= 1 && K <= DS4_M5_MAX_ROUTE) {
+        ok = m5_ssd_decode(g, l, misses, n_miss, K);
         *up_done = ok;
     } else if (ok && n_miss > 0) {
         const uint64_t up_base = l->ffn_up_exps->abs_offset;
@@ -75442,7 +75512,8 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
     const uint64_t HT = g_ds4_m5.gdp_conv_kernel > 1u ? (uint64_t)(g_ds4_m5.gdp_conv_kernel - 1u) : 1u;
     const uint64_t LD = g_ds4_m5.expert_latent_dim;
     const uint64_t FE = DS4_N_FF_EXP, FD = DS4_N_FF_DENSE;
-    const uint64_t NE = DS4_N_EXPERT, K = DS4_N_EXPERT_USED;
+    const uint64_t NE = DS4_N_EXPERT;
+    const uint64_t KS = ds4_m5_route_capacity();
 
     /* Determine SSD LRU expert cache size & cap_tokens bound before allocating */
     if (ssd_streaming) {
@@ -75470,12 +75541,12 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
                 const uint64_t budget = ws ? (ws * 2u) / 5u : (UINT64_C(8) << 30);
                 n_slots = pair_bytes ? (uint32_t)(budget / pair_bytes) : (uint32_t)total_exps;
             }
-            if (n_slots < (uint32_t)K) n_slots = (uint32_t)K;
+            if (n_slots < KS) n_slots = (uint32_t)KS;
             if ((uint64_t)n_slots > total_exps) n_slots = (uint32_t)total_exps;
             /* A layer has at most NE distinct experts, even for thousands
-             * of tokens. Only a sub-layer cache needs a worst-case T*K cap. */
-            if (n_slots < NE && cap_tokens > n_slots / K)
-                cap_tokens = (uint32_t)(n_slots / K);
+             * of tokens. Only a sub-layer cache needs a worst-case T*KS cap. */
+            if (n_slots < NE && cap_tokens > n_slots / KS)
+                cap_tokens = (uint32_t)(n_slots / KS);
 
             g->ssd_streaming = true;
             g->ssd_fd = m->fd;
@@ -75507,9 +75578,9 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
     const uint64_t MAX_V = KV_DIM > NH * V_DIM ? KV_DIM : NH * V_DIM;
     const uint64_t MAX_O = Q_DIM > V_DIM ? Q_DIM : V_DIM;
     const uint64_t FF = FD > FE ? FD : FE;
-    const uint64_t MAX_FF = FF > K * LD ? FF : K * LD;
+    const uint64_t MAX_FF = FF > KS * LD ? FF : KS * LD;
     const uint64_t mixer = MAX_Q + MAX_K + MAX_V + QK_DIM + NH * (QK_DIM + V_DIM);
-    const uint64_t work = mixer > K * FE ? mixer : K * FE;
+    const uint64_t work = mixer > KS * FE ? mixer : KS * FE;
 
     bool ok = true;
     for (uint32_t il = 0; il < g_ds4_m5.n_blocks && ok; il++) {
@@ -75556,27 +75627,32 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
     g->normed_o      = m5_alloc_f32(T * V_DIM);
     g->ffn_h         = m5_alloc_f32(T * MAX_FF);
     g->router_logits = m5_alloc_f32(T * NE);
-    g->top_idx       = m5_alloc_i32(T * K);
-    g->top_w         = m5_alloc_f32(T * K);
-    g->tp_idx        = m5_alloc_i32(T * K);
-    g->tp_w          = m5_alloc_f32(T * K);
+    g->top_idx       = m5_alloc_i32(T * KS);
+    g->top_w         = m5_alloc_f32(T * KS);
+    g->tp_idx        = m5_alloc_i32(T * KS);
+    g->tp_w          = m5_alloc_f32(T * KS);
     g->latent        = m5_alloc_f32(T * LD);
     g->routed_acc    = m5_alloc_f32(T * LD);
     g->routed_norm   = m5_alloc_f32(T * LD);
     g->logits        = m5_alloc_f32((uint64_t)logit_rows * V);
     g->argmax_id     = m5_alloc_i32(logit_rows < 2u ? 2u : logit_rows);
     g->d_pos0        = m5_alloc_i32(1);
+    if (g_ds4_m5.expand_budget) {
+        g->expand_used = m5_alloc_i32(2);
+        if (g->expand_used) ds4_gpu_tensor_fill_f32(g->expand_used, 0.0f, 2);
+    }
 
     ok = ok && g->token_ids && g->R && g->normed && g->rx && g->u && g->u_sh &&
          g->q_buf && g->k_buf && g->v_buf && g->q_conv && g->k_conv && g->v_conv &&
          g->dec_buf && g->beta_buf && g->gate_buf && g->o_buf && g->normed_o &&
          g->ffn_h && g->router_logits && g->top_idx && g->top_w && g->tp_idx && g->tp_w &&
-         g->latent && g->routed_acc && g->routed_norm && g->moe_h && g->logits && g->argmax_id && g->d_pos0;
+         g->latent && g->routed_acc && g->routed_norm && g->moe_h && g->logits && g->argmax_id && g->d_pos0 &&
+         (!g_ds4_m5.expand_budget || g->expand_used);
 
     if (ok && g->ssd_streaming) {
         g->ssd_up_pool      = ds4_gpu_tensor_alloc((uint64_t)g->ssd_n_slots * g->ssd_up_exp_bytes);
         g->ssd_dn_pool      = ds4_gpu_tensor_alloc((uint64_t)g->ssd_n_slots * g->ssd_dn_exp_bytes);
-        g->ssd_slots_gpu    = m5_alloc_i32(T * K);
+        g->ssd_slots_gpu    = m5_alloc_i32(T * KS);
         g->ssd_slot_key     = xmalloc((size_t)g->ssd_n_slots * sizeof(int32_t));
         g->ssd_slot_lru     = xcalloc((size_t)g->ssd_n_slots, sizeof(uint64_t));
         g->ssd_lru_prev     = xmalloc((size_t)g->ssd_n_slots * sizeof(int32_t));
@@ -75586,8 +75662,8 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         g->ssd_free_next    = 0;
         const size_t n_ssd_layers = (size_t)g_ds4_m5.n_blocks + (DS4_N_NEXTN_PREDICT > 0 ? 1u : 0u);
         g->ssd_layer_slot   = xmalloc(n_ssd_layers * NE * sizeof(int32_t));
-        g->ssd_top_idx_host = xmalloc((size_t)T * K * sizeof(int32_t));
-        g->ssd_slots_host   = xmalloc((size_t)T * K * sizeof(int32_t));
+        g->ssd_top_idx_host = xmalloc((size_t)T * KS * sizeof(int32_t));
+        g->ssd_slots_host   = xmalloc((size_t)T * KS * sizeof(int32_t));
 #ifdef __APPLE__
         g->ssd_direct_ptr   = true;
         g->ssd_stage_buf    = NULL;
@@ -75820,6 +75896,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
             if (want_head && g->mtp_h) g->mtp_h_rows = (all_logits && T >= 2u) ? 2u : 1u;
             if (!ds4_gpu_end_commands()) return false;
             g->pos += T;
+            g->expand_rows += (uint64_t)T * ds4_m5_expand_layers();
             const uint64_t rows = all_logits ? T : 1u;
             if (logits_out && !ds4_gpu_tensor_read(g->logits, 0, logits_out, rows * V * sizeof(float))) return false;
             if (argmax_out && !ds4_gpu_tensor_read(g->argmax_id, 0, argmax_out, rows * sizeof(int32_t))) return false;
@@ -75851,13 +75928,15 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
     m5_ssd_ahead *ahead = NULL;
     if (g->ssd_streaming && T >= min_ahead && g->tp_world <= 1 && g->ssd_n_slots >= 2 * NE &&
         NE <= DS4_MAX_EXPERT && E >= K && FE >= K)
-        ahead = m5_ssd_ahead_new(g, sample * K);
+        ahead = m5_ssd_ahead_new(g, sample * ds4_m5_route_capacity());
     for (uint32_t il = 0; il < g_ds4_m5.n_blocks && ok; il++) {
         const ds4_layer_weights *l = &w->layer[il];
         uint32_t next = il + 1;
         if (ahead) while (next < g_ds4_m5.n_blocks && !ds4_m5_is_moe(next)) next++;
         const bool predict = ahead && next < g_ds4_m5.n_blocks;
         const bool is_moe = ds4_m5_is_moe(il);
+        /* An expanded block fills up to its budget; unused slots stay -1. */
+        const uint32_t KS = ds4_m5_route_slots(il);
 
         /* Shortcut-MoE reads R_in (the wide residual BEFORE the mixer).
          * Computing rx, router top_idx/top_w, and latent BEFORE the mixer
@@ -75867,9 +75946,12 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
             ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->rx, g->R, m->map, m->size,
                     l->m5_moe_sc_read->abs_offset, l->m5_moe_sc_norm->abs_offset, T, E, WR, DS4_RMS_EPS);
             ok = ok && m5_graph_dense_mm(g->router_logits, m, l->ffn_gate_inp, g->rx, T);
+            const bool expand = ds4_m5_moe_expanded(il);
             ok = ok && ds4_gpu_m5_moe_router_tensor(g->top_idx, g->top_w, g->router_logits,
-                    m->map, m->size, l->ffn_exp_probs_b->abs_offset, T, NE, K,
-                    g_ds4_m5.router_bias_logit, g_ds4_m5.routed_scale);
+                    m->map, m->size, l->ffn_exp_probs_b->abs_offset, T, NE, K, KS,
+                    g_ds4_m5.router_bias_logit, g_ds4_m5.routed_scale,
+                    g_ds4_m5.expand_threshold, g_ds4_m5.expand_decay_start, g_ds4_m5.expand_decay_end,
+                    expand ? g->expand_used : NULL);
             ok = ok && m5_graph_dense_mm(g->latent, m, l->m5_moe_down_proj, g->rx, T);
             if (ok && calib && *calib) {
                 ok = ds4_gpu_end_commands() != 0;
@@ -75886,7 +75968,8 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 ok = ok && m5_graph_dense_mm(g->router_logits, m, q->ffn_gate_inp, g->normed, sample);
                 ok = ok && ds4_gpu_m5_moe_router_tensor(g->ffn_h, g->u_sh, g->router_logits,
                         m->map, m->size, q->ffn_exp_probs_b->abs_offset, sample, NE, K,
-                        g_ds4_m5.router_bias_logit, g_ds4_m5.routed_scale);
+                        ds4_m5_route_slots(next), g_ds4_m5.router_bias_logit, g_ds4_m5.routed_scale,
+                        g_ds4_m5.expand_threshold, g_ds4_m5.expand_decay_start, g_ds4_m5.expand_decay_end, NULL);
             }
             if (g->ssd_streaming && ok) {
                 const double tw0 = m5_now_ms();
@@ -75894,7 +75977,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 in_cmd = false;
                 g->ssd_wait_ms += (m5_now_ms() - tw0);
                 if (ok) {
-                    const size_t idx_bytes = (size_t)T * K * sizeof(int32_t);
+                    const size_t idx_bytes = (size_t)T * KS * sizeof(int32_t);
                     if (g->ssd_direct_ptr) {
                         const void *src = ds4_gpu_tensor_contents(g->top_idx);
                         if (!src) ok = false;
@@ -75904,7 +75987,8 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                     }
                 }
                 if (ok && predict)
-                    ok = ds4_gpu_tensor_read(g->ffn_h, 0, ahead->ids, (size_t)sample * K * sizeof(int32_t)) != 0;
+                    ok = ds4_gpu_tensor_read(g->ffn_h, 0, ahead->ids,
+                                            (size_t)sample * ds4_m5_route_slots(next) * sizeof(int32_t)) != 0;
                 if (ok) {
                     ok = ds4_gpu_begin_commands() != 0;
                     in_cmd = ok;
@@ -75985,9 +76069,10 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                  * executes them concurrently with CPU parallel NVMe expert pread! */
                 ok = ok && ds4_gpu_flush_commands() != 0;
 #endif
-                m5_ssd_ahead_finish(g, ahead, ok ? T * K : 0);
+                m5_ssd_ahead_finish(g, ahead, ok ? T * KS : 0);
                 ok = ok && m5_ssd_prepare_layer_from_host(g, l, il, T, ahead, &up_done);
-                if (ok && predict) m5_ssd_ahead_start(g, ahead, &w->layer[next], next, sample * K);
+                if (ok && predict) m5_ssd_ahead_start(g, ahead, &w->layer[next], next,
+                                                      sample * ds4_m5_route_slots(next));
             }
             const uint32_t up = l->ffn_up_exps->type, down = l->ffn_down_exps->type;
 #ifdef __APPLE__
@@ -76011,22 +76096,22 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 ds4_gpu_tensor *lists = g->router_logits, *counts = g->rx, *part = g->ffn_h;
                 const ds4_gpu_tensor *ids = g->ssd_streaming ? g->ssd_slots_gpu : g->top_idx;
                 const uint32_t nw = g->ssd_streaming ? g->ssd_n_slots : NE;
-                ok = ok && ds4_gpu_qwen4_moe_build_lists_tensor(lists, counts, g->top_idx, T, K, NE, T);
+                ok = ok && ds4_gpu_qwen4_moe_build_lists_tensor(lists, counts, g->top_idx, T, KS, NE, T);
                 ok = ok && ds4_gpu_m5_expert_mm_tensor(g->moe_h, g->latent, lists, counts,
                         ids, g->ssd_up_pool, m->map, m->size, l->ffn_up_exps->abs_offset,
-                        up, nw, NE, T, K, LD, FE, true, g_ds4_m5.sqrelu_clamp);
+                        up, nw, NE, T, KS, LD, FE, true, g_ds4_m5.sqrelu_clamp);
                 ok = ok && ds4_gpu_m5_expert_mm_tensor(part, g->moe_h, lists, counts,
                         ids, g->ssd_dn_pool, m->map, m->size, l->ffn_down_exps->abs_offset,
-                        down, nw, NE, T, K, FE, LD, false, 0);
+                        down, nw, NE, T, KS, FE, LD, false, 0);
                 ok = ok && ds4_gpu_qwen4_moe_reduce_tensor(g->routed_acc, part, g->top_w,
-                        NULL, NULL, NULL, NULL, T, K, K, LD, 0);
+                        NULL, NULL, NULL, NULL, T, KS, KS, LD, 0);
             } else if (g->ssd_streaming) {
                 if (!up_done) ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(g->moe_h, g->latent,
                         g->ssd_slots_gpu, g->ssd_up_pool, l->ffn_up_exps->type,
-                        T, g->ssd_n_slots, K, g->ssd_max_rows, LD, FE, g_ds4_m5.sqrelu_clamp);
+                        T, g->ssd_n_slots, KS, g->ssd_max_rows, LD, FE, g_ds4_m5.sqrelu_clamp);
                 ok = ok && ds4_gpu_m5_moe_experts_down_accum_buf_tensor(g->routed_acc, g->moe_h,
                         g->ssd_slots_gpu, g->top_w, g->ssd_dn_pool, l->ffn_down_exps->type,
-                        T, g->ssd_n_slots, K, g->ssd_max_rows, FE, LD);
+                        T, g->ssd_n_slots, KS, g->ssd_max_rows, FE, LD);
             } else if (g->tp_world == 2u) {
                 const uint32_t low = NE / 2u;
                 const uint32_t exp_first = g->tp_rank == 1u ? low : 0u;
@@ -76034,20 +76119,20 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 const uint64_t up_exp_bytes = l->ffn_up_exps->bytes / NE;
                 const uint64_t dn_exp_bytes = l->ffn_down_exps->bytes / NE;
                 ok = ok && ds4_gpu_m5_tp_filter_experts_tensor(g->tp_idx, g->tp_w,
-                        g->top_idx, g->top_w, T * K, exp_first, exp_count);
+                        g->top_idx, g->top_w, T * KS, exp_first, exp_count);
                 ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_tensor(g->moe_h, g->latent, g->tp_idx,
                         m->map, m->size, l->ffn_up_exps->abs_offset + (uint64_t)exp_first * up_exp_bytes,
-                        l->ffn_up_exps->type, T, exp_count, K, LD, FE, g_ds4_m5.sqrelu_clamp);
+                        l->ffn_up_exps->type, T, exp_count, KS, LD, FE, g_ds4_m5.sqrelu_clamp);
                 ok = ok && ds4_gpu_m5_moe_experts_down_accum_tensor(g->routed_acc, g->moe_h, g->tp_idx, g->tp_w,
                         m->map, m->size, l->ffn_down_exps->abs_offset + (uint64_t)exp_first * dn_exp_bytes,
-                        l->ffn_down_exps->type, T, exp_count, K, FE, LD);
+                        l->ffn_down_exps->type, T, exp_count, KS, FE, LD);
             } else {
                 ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_tensor(g->moe_h, g->latent, g->top_idx,
                         m->map, m->size, l->ffn_up_exps->abs_offset, l->ffn_up_exps->type,
-                        T, NE, K, LD, FE, g_ds4_m5.sqrelu_clamp);
+                        T, NE, KS, LD, FE, g_ds4_m5.sqrelu_clamp);
                 ok = ok && ds4_gpu_m5_moe_experts_down_accum_tensor(g->routed_acc, g->moe_h, g->top_idx, g->top_w,
                         m->map, m->size, l->ffn_down_exps->abs_offset, l->ffn_down_exps->type,
-                        T, NE, K, FE, LD);
+                        T, NE, KS, FE, LD);
             }
             if (g->tp_world == 2u) {
                 ok = ok && m5_tp_sum_partial(g, g->routed_acc, il, T, LD);
@@ -76112,6 +76197,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
     if (in_cmd && !ds4_gpu_end_commands()) ok = false;
     if (!ok) return false;
     g->pos += T;
+    g->expand_rows += (uint64_t)T * ds4_m5_expand_layers();
 
     const uint64_t rows = all_logits ? T : 1u;
     if (logits_out && !ds4_gpu_tensor_read(g->logits, 0, logits_out, rows * V * sizeof(float))) return false;
@@ -76254,8 +76340,8 @@ static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, con
             const ds4_gpu_tensor *r_in = w->m5_mtp_moe_sc_norm ? g->rx : g->mtp_xn;
             ok = ok && m5_graph_dense_mm(g->router_logits, m, w->m5_mtp_gate_inp, r_in, 1);
             ok = ok && ds4_gpu_m5_moe_router_tensor(g->top_idx, g->top_w, g->router_logits,
-                          m->map, m->size, w->m5_mtp_exp_probs_b->abs_offset, 1, NE, K,
-                          g_ds4_m5.router_bias_logit, g_ds4_m5.routed_scale);
+                          m->map, m->size, w->m5_mtp_exp_probs_b->abs_offset, 1, NE, K, K,
+                          g_ds4_m5.router_bias_logit, g_ds4_m5.routed_scale, 0.0f, 0.0f, 0.0f, NULL);
             ok = ok && m5_graph_dense_mm(g->latent, m, w->m5_mtp_moe_down_proj, r_in, 1);
             if (g->ssd_streaming && ok) {
                 const double tw0 = m5_now_ms();
@@ -76352,6 +76438,12 @@ static bool m5_graph_mtp_predict(ds4_m5_gpu_graph *g, const ds4_model *m, const 
 }
 #endif
 
+/* Expert use of a forward pass, when the router budget was expanded. */
+static void m5_report_experts(uint64_t used, uint64_t rows) {
+    if (!rows) return;
+    fprintf(stderr, "ds4: Mistral 5 MoE experts per token: %.3f\n", (double)used / (double)rows);
+}
+
 static int mistral5_first_token_test(const ds4_engine *e, const ds4_tokens *prompt,
                                      bool use_gpu) {
     const ds4_model *model = &e->model;
@@ -76397,6 +76489,9 @@ static int mistral5_first_token_test(const ds4_engine *e, const ds4_tokens *prom
             fprintf(stderr, "ds4: Mistral 5 SSD streaming stats: hits=%llu misses=%llu chunk=%u\n",
                     (unsigned long long)g.ssd_hits, (unsigned long long)g.ssd_misses, step_cap);
         }
+        uint64_t expand_used = 0;
+        if (g.expand_used) ds4_gpu_tensor_read(g.expand_used, 0, &expand_used, sizeof(expand_used));
+        m5_report_experts(expand_used, g.expand_rows);
         m5_graph_free(&g);
         if (!ok) {
             fprintf(stderr, "ds4: Mistral 5 GPU first-token forward failed\n");
@@ -76413,6 +76508,7 @@ static int mistral5_first_token_test(const ds4_engine *e, const ds4_tokens *prom
             mistral5_ref_forward_token(model, weights, &st, seq[i], i,
                                        all_logits + (size_t)i * DS4_N_VOCAB);
         }
+        m5_report_experts(st.expand_used, st.expand_rows);
         mistral5_ref_state_free(&st);
     }
 
@@ -79412,6 +79508,41 @@ static int ds4_engine_open_internal(ds4_engine **out,
             *out = NULL;
             return 1;
         }
+    }
+    if (opt->moe_expand.enabled && !opt->inspect_only) {
+        const ds4_moe_expand *x = &opt->moe_expand;
+        const uint32_t layers = x->layers ? x->layers : g_ds4_m5.n_moe;
+        /* Only the CUDA router expands. The CPU path is its reference. */
+        const bool cuda =
+#if defined(DS4_HAS_MISTRAL5_GPU) && !defined(DS4_ROCM_BUILD)
+            e->backend == DS4_BACKEND_CUDA;
+#else
+            false;
+#endif
+        if (!ds4_model_is_mistral5() || !(e->backend == DS4_BACKEND_CPU || cuda) ||
+            opt->tp.role != DS4_TP_NONE || opt->cuda_tensor_parallel ||
+            (gpu_cfg && gpu_cfg->n_gpus > 1) || opt->distributed.role != DS4_DISTRIBUTED_NONE ||
+            x->budget <= DS4_N_EXPERT_USED || x->budget > DS4_N_EXPERT ||
+            x->budget > DS4_M5_MAX_ROUTE || layers == 0 || layers > g_ds4_m5.n_moe ||
+            !(x->threshold >= 0.0f && x->threshold <= 1.0f) || x->decay_end > x->decay_start ||
+            !(x->decay_start > 0.0f && x->decay_start <= 1.0f) || !(x->decay_end > 0.0f && x->decay_end <= 1.0f)) {
+            fprintf(stderr, "ds4: --moe-expand needs Mistral 5 on a single CUDA GPU (or --cpu as the "
+                            "reference), a budget above %u and up to %u routes, at most as many trailing "
+                            "MoE layers as the model has, and a decay that does not increase\n",
+                    DS4_N_EXPERT_USED, DS4_N_EXPERT < DS4_M5_MAX_ROUTE ? DS4_N_EXPERT : DS4_M5_MAX_ROUTE);
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        g_ds4_m5.expand_first = g_ds4_m5.n_moe - layers;
+        g_ds4_m5.expand_budget = x->budget;
+        g_ds4_m5.expand_threshold = x->threshold;
+        g_ds4_m5.expand_decay_start = x->decay_start;
+        g_ds4_m5.expand_decay_end = x->decay_end;
+        fprintf(stderr, "ds4: MoE expert-budget expansion: last %u of %u MoE layers, %u -> %u experts, "
+                        "threshold %.2f, decay %.2f -> %.2f\n",
+                layers, g_ds4_m5.n_moe, DS4_N_EXPERT_USED, x->budget,
+                x->threshold, x->decay_start, x->decay_end);
     }
     if (ds4_model_is_qwen4() && !opt->inspect_only) {
         if (e->ssd_streaming && (e->ssd_streaming_full_layers || e->ssd_streaming_preload_experts)) {
@@ -86170,6 +86301,35 @@ int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p
     return sample_top_p_min_p(session_sampling_logits(s, s->logits, NULL, 0),
                               DS4_N_VOCAB, temperature, top_k,
                               top_p, min_p, rng, s->sample_probs);
+}
+
+bool ds4_session_moe_expand_stats(ds4_session *s, ds4_moe_expand_stats *out) {
+    if (!s || !out || !g_ds4_m5.expand_budget) return false;
+    uint64_t used = 0, rows = 0;
+    if (s->m5_graph_ready) {
+        rows = s->m5_graph.expand_rows;
+        if (rows && !ds4_gpu_tensor_read(s->m5_graph.expand_used, 0, &used, sizeof(used))) return false;
+    } else {
+        used = s->m5_state.expand_used;
+        rows = s->m5_state.expand_rows;
+    }
+    memset(out, 0, sizeof(*out));
+    out->native = DS4_N_EXPERT_USED;
+    out->n_expanded = ds4_m5_expand_layers();
+    out->n_moe = g_ds4_m5.n_moe;
+    if (!rows || !out->n_expanded) return true;
+    out->expanded = (double)used / (double)rows;
+    out->all = (out->expanded * out->n_expanded +
+                (double)out->native * (out->n_moe - out->n_expanded)) / out->n_moe;
+    return true;
+}
+
+void ds4_session_log_moe_experts(ds4_session *s) {
+    ds4_moe_expand_stats st;
+    if (!ds4_session_moe_expand_stats(s, &st) || !st.n_expanded) return;
+    ds4_log(stderr, DS4_LOG_OK,
+            "ds4: MoE experts per token: %.2f on %u expanded layers (native %u), %.2f over %u MoE layers\n",
+            st.expanded, st.n_expanded, st.native, st.all, st.n_moe);
 }
 
 int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k) {

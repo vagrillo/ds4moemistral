@@ -3963,11 +3963,21 @@ int ds4_gpu_m5_attn_nope_mqa_tensor(
         const ds4_gpu_tensor *kv_k, const ds4_gpu_tensor *kv_v, const ds4_gpu_tensor *sel,
         uint32_t n_tokens, uint32_t pos0, uint32_t n_heads, uint32_t n_kv_heads,
         uint32_t head_dim, uint32_t dsa_top_k);
+/* Top native_k experts per token by sigmoid(logit) + bias. A token gets
+ * `slots` indices and weights. Above native_k the budget is expanded (see
+ * ds4_moe_expand): the first native_k experts keep their router weight and
+ * each later one joins while its score is above threshold times the
+ * native_k-th score, with its router weight times a factor that decays
+ * linearly from decay_start to decay_end. The active weights keep their
+ * native sum. An unused slot holds index -1 and weight 0. `used`, when given,
+ * is one uint64 that accumulates the number of active routes. */
 int ds4_gpu_m5_moe_router_tensor(
         ds4_gpu_tensor *top_idx, ds4_gpu_tensor *top_w, const ds4_gpu_tensor *logits,
         const void *model_map, uint64_t model_size, uint64_t bias_offset,
-        uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
-        bool bias_logit, float routed_scale);
+        uint32_t n_tokens, uint32_t n_experts, uint32_t native_k, uint32_t slots,
+        bool bias_logit, float routed_scale,
+        float expand_threshold, float expand_decay_start, float expand_decay_end,
+        ds4_gpu_tensor *used);
 /* Indexed expert product with a [token, route] output. The up projection
  * broadcasts one latent per token and applies squared ReLU. Each id
  * indexes a weight in the model or a physical slot in the SSD pool. */

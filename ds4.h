@@ -141,6 +141,31 @@ typedef struct {
     int debug_hash;             /* cross-check hidden state every N tokens */
 } ds4_tp_options;
 
+/* Expert-budget expansion of the Mistral 5 router. The trailing MoE layers
+ * keep their native top-K routes and admit the next ranked experts, up to
+ * `budget` in total, while a candidate's selection score stays above
+ * `threshold` times the score of the K-th. An added route keeps its router
+ * weight times a factor that falls linearly from `decay_start` to
+ * `decay_end`; all active weights are then renormalized to their native sum.
+ * A zeroed struct leaves the router untouched. */
+typedef struct {
+    float    threshold;
+    float    decay_start;
+    float    decay_end;
+    uint32_t budget;   /* Routes per token on an expanded layer. */
+    uint32_t layers;   /* Trailing MoE layers to expand; 0 takes every MoE layer. */
+    bool     enabled;
+} ds4_moe_expand;
+
+/* Routed experts per token, averaged over the tokens a session evaluated. */
+typedef struct {
+    double   expanded;    /* Layers with an expanded budget. */
+    double   all;         /* Every MoE layer. */
+    uint32_t native;      /* Routes of a layer that was not expanded. */
+    uint32_t n_expanded;
+    uint32_t n_moe;
+} ds4_moe_expand_stats;
+
 typedef struct {
     const char *model_path;
     const char *mtp_path;
@@ -188,9 +213,15 @@ typedef struct {
     uint32_t load_layer_start;
     uint32_t load_layer_end;
     bool load_output;
+    ds4_moe_expand moe_expand;
     ds4_distributed_options distributed;
     ds4_tp_options tp;
 } ds4_engine_options;
+
+/* Expert use of a Mistral 5 session. False when the router is not expanded. */
+bool ds4_session_moe_expand_stats(ds4_session *s, ds4_moe_expand_stats *out);
+/* Adds the expert use to the timing log of a session with an expanded router. */
+void ds4_session_log_moe_experts(ds4_session *s);
 
 typedef struct {
     float *data;
