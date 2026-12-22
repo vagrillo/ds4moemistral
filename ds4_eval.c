@@ -2,6 +2,7 @@
 #include "ds4_distributed.h"
 #include "ds4_eval_cases.h"
 #include "ds4_help.h"
+#include "ds4_moe_expand.h"
 #include "ds4_tp.h"
 
 /* ds4-eval: small built-in benchmark integration test.
@@ -1203,6 +1204,7 @@ typedef struct {
     ds4_think_mode think_mode;
     ds4_dist_options dist;
     ds4_tp_options tp;
+    ds4_moe_expand moe_expand;
     bool plain;
     bool warm_weights;
     bool quality;
@@ -1727,6 +1729,8 @@ static eval_config parse_options(int argc, char **argv) {
             c.backend = DS4_BACKEND_CPU;
         } else if (!strcmp(arg, "--quality")) {
             c.quality = true;
+        } else if (ds4_moe_expand_option(argc, argv, &i, &c.moe_expand, "ds4-eval")) {
+            /* Expert-budget expansion of the Mistral 5 router. */
         } else if (!strcmp(arg, "--ngrams-in-ram")) {
             c.ngrams_in_ram = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
@@ -4805,6 +4809,7 @@ int main(int argc, char **argv) {
         .simulate_used_memory_bytes = cfg.simulate_used_memory_bytes,
         .warm_weights = cfg.warm_weights,
         .quality = cfg.quality,
+        .moe_expand = cfg.moe_expand,
         .ngrams_in_ram = cfg.ngrams_in_ram,
         .ssd_streaming = cfg.ssd_streaming,
         .ssd_streaming_cold = cfg.ssd_streaming_cold,

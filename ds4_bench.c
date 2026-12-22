@@ -2,6 +2,7 @@
 #include "ds4_distributed.h"
 #include "ds4_gpu_args.h"
 #include "ds4_help.h"
+#include "ds4_moe_expand.h"
 #include "ds4_tp.h"
 
 /* Purpose-built throughput benchmark.
@@ -62,6 +63,7 @@ typedef struct {
     const char *dump_frontier_logits_dir;
     ds4_dist_options dist;
     ds4_tp_options tp;
+    ds4_moe_expand moe_expand;
     bool warm_weights;
     bool quality;
     bool ngrams_in_ram;
@@ -329,6 +331,8 @@ static bench_config parse_options(int argc, char **argv) {
             c.backend = DS4_BACKEND_CPU;
         } else if (!strcmp(arg, "--quality")) {
             c.quality = true;
+        } else if (ds4_moe_expand_option(argc, argv, &i, &c.moe_expand, "ds4-bench")) {
+            /* Expert-budget expansion of the Mistral 5 router. */
         } else if (!strcmp(arg, "--ngrams-in-ram")) {
             c.ngrams_in_ram = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
@@ -663,6 +667,7 @@ int main(int argc, char **argv) {
         .power_percent = cfg.power_percent,
         .warm_weights = cfg.warm_weights,
         .quality = cfg.quality,
+        .moe_expand = cfg.moe_expand,
         .dspark = cfg.dspark,
         .dspark_confidence_threshold = cfg.dspark_confidence_threshold,
         .dspark_confidence_threshold_set = cfg.dspark_confidence_threshold_set,

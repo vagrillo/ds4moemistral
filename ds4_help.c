@@ -192,14 +192,17 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
             opt(fp, c, "--dspark-confidence F", "Enable DSpark with confidence pruning threshold 0..1. Greedy/opportunistic default: resident Spark Q2 0.4, two-Spark Flash Q2/MXFP4 0, Metal 0.6, other CUDA/ROCm 0.7; exact sampling: 0.8");
             opt(fp, c, "--mtp-exact-sampling", "Preserve the ordinary temperature distribution instead of accepting target-matching greedy drafts directly.");
             opt(fp, c, "--dspark-strict", "Load DSpark support but keep target-only decode.");
+        } else if (tool == DS4_HELP_BENCH) {
+            opt(fp, c, "--dspark", "Benchmark greedy DSpark using the support GGUF passed with --mtp-model.");
+            opt(fp, c, "--dspark-confidence F", "DSpark confidence pruning threshold 0..1.");
+        }
+        if (tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT || tool == DS4_HELP_SERVER ||
+            tool == DS4_HELP_BENCH || tool == DS4_HELP_EVAL) {
             opt(fp, c, "--moe-expand", "Mistral 5 on CUDA: raise the expert budget of the trailing MoE layers. A token keeps its top experts and adds lower-ranked ones while their router score stays above a fraction of the last kept score. Default: all 28 layers, 10 -> 20 experts, threshold 0.80, added weight decaying 0.99 -> 0.50.");
             opt(fp, c, "--moe-expand-threshold F", "Fraction of the last native expert's score that a candidate must exceed to be added. Default: 0.80. 1.0 adds nothing and leaves the model unchanged.");
             opt(fp, c, "--moe-expand-budget N", "Experts per token on an expanded layer. Default: 20.");
             opt(fp, c, "--moe-expand-layers N", "Expand the last N MoE layers. Default: all of them.");
             opt(fp, c, "--moe-expand-decay A,B", "Weight factor of the first and the last added expert. Default: 0.99,0.5.");
-        } else if (tool == DS4_HELP_BENCH) {
-            opt(fp, c, "--dspark", "Benchmark greedy DSpark using the support GGUF passed with --mtp-model.");
-            opt(fp, c, "--dspark-confidence F", "DSpark confidence pruning threshold 0..1.");
         }
         opt(fp, c, "--quality", "Prefer exact kernels where faster approximate paths exist.");
         opt(fp, c, "--warm-weights", "Touch resident weights at startup to reduce first-use stalls.");
