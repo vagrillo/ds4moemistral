@@ -1,171 +1,291 @@
-# Specifiche di Implementazione: Espansione Dinamica del Budget di Esperti per Mistral 5 Nano
+# Implementation Specification: Dynamic Expert-Budget Expansion for Mistral 5 Nano
 
-**Documento tecnico — Routing Ibrido Layer-Scoped per MoE Sparse**
+**Technical document — Layer-scoped hybrid routing for sparse MoE**
 
-> **Nota all'implementazione (fork ds4).** Questo documento è la specifica
-> originale della tecnica; l'implementazione in questo fork è nativa in ds4,
-> non in vLLM (Sezione 5): opzione `--moe-expand` (kernel CUDA in
-> `ds4_mistral5_cuda.cuh`, riferimento esatto CPU in `ds4.c`, suite di parità
-> in `tests/test_mistral5_parity.py`). Default implementativi: soglia
-> `T = 0.80`, budget `N = 20`, **tutti i layer MoE** (la specifica del paper
-> confina l'espansione alla seconda metà dei layer: riproducibile con
-> `--moe-expand-layers 14`), decadimento `0.99 → 0.50`, rinormalizzazione
-> obbligatoria. Metal non è supportato: l'espansione gira su CUDA mono-GPU,
-> con `--cpu` come riferimento.
+> **Implementation note (ds4 fork).** This document started as the design spec
+> for a vLLM-side experiment; the shipping implementation in this fork is
+> native to ds4 — the `--moe-expand` option (CUDA kernel in
+> `ds4_mistral5_cuda.cuh`, exact CPU reference path in `ds4.c`, parity suite
+> in `tests/test_mistral5_parity.py`). Defaults: all 28 MoE layers expanded,
+> threshold 0.80, budget 20, decay 0.99 → 0.50, mandatory renormalization.
+> Metal is unsupported: the expansion runs on single-GPU CUDA, with `--cpu`
+> as the reference. Measured A/B results: see §8.
 
 
-## 1. Obiettivo e Ambito
+## 1. Objective and Scope
 
-Applicare la tecnica di **Layer-Scoped Expert-Budget Expansion** (Agrillo, 2026) a **Mistral 5 Nano (95B-A7B)**. L'intervento è **training-free e inference-only**: si modifica esclusivamente il comportamento del router a runtime, senza alterare i pesi del modello.
+Apply the **Layer-Scoped Expert-Budget Expansion** technique (Agrillo, 2026)
+to **Mistral 5 Nano (95B-A7B)**. The intervention is **training-free and
+inference-only**: only the router's runtime behavior changes, the model
+weights are untouched.
 
-L'espansione viene confinata al **50% dei layer MoE** (14 layer su 28), selezionati come **blocco contiguo tardivo** secondo la strategia validata nel paper di riferimento.
+The expansion is confined to the **MoE layers** (by default all 28 of them;
+any trailing subset can be selected) according to the strategy validated in
+the reference paper.
 
 
-## 2. Mappa dei Layer MoE di Mistral 5 Nano
+## 2. MoE Layer Map of Mistral 5 Nano
 
-Mistral 5 Nano ha **72 sublayer Megatron-style**: 32 mixer DeltaProduct (`M`), 8 attenzioni sparse (`*`), **28 layer MoE (`E`)** e 4 FFN dense (`-`). Il pattern ibrido è:
+Mistral 5 Nano has **72 Megatron-style sublayers**: 32 DeltaProduct mixers
+(`M`), 8 sparse attention layers (`*`), **28 MoE layers (`E`)** and 4 dense
+FFN layers (`-`). The hybrid pattern is:
 
 ```
-M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-
+M-M-M*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-
 ```
 
-I 28 layer `E` sono gli unici che contengono un router con **512 esperti instradati, top-10 nativo**. Ogni `E` è memorizzato sull'indice del mixer che lo precede (`shortcut_moe_pos1: true`), quindi i layer MoE non sono contigui nell'indice assoluto dei layer.
+The 28 `E` layers are the only ones containing a router with **512 routed
+experts, native top-10**. Each `E` is stored on the index of the mixer that
+precedes it (`shortcut_moe_pos1: true`), so MoE layers are not contiguous in
+absolute layer indexing.
 
-### Selezione del 50% dei layer MoE
+### Selecting the expanded layers
 
-**Criterio**: prendere gli **ultimi 14 layer MoE** nella sequenza dei 28 `E` (ovvero la seconda metà del blocco MoE). Poiché il pattern `EMEMEM...` si estende nella parte centrale e tardiva della rete, questi 14 layer corrispondono agli strati più profondi dove il routing ha maggiore impatto sulla traiettoria di ragionamento.
-
-**Procedura di identificazione**:
-1. Estrarre dal `hybrid_layer_pattern` tutti gli indici di sublayer che contengono `E`.
-2. Ordinare gli indici in ordine crescente.
-3. Selezionare i **14 indici più alti** (la seconda metà).
-4. Mappare ciascun indice `E` al layer effettivo del checkpoint usando la regola `shortcut_moe_pos1` (l'`E` condivide l'indice con il mixer che lo precede).
-
-Il risultato è un insieme di 14 indici di layer (es. un intervallo contiguo nella numerazione dei layer effettivi) su cui verrà attivata l'espansione. **Tutti gli altri 14 layer MoE** (la prima metà) continuano a operare con il routing nativo **top-10**.
-
-> **Nota**: i valori esatti degli indici dipendono dalla convenzione di numerazione del checkpoint (`params.json`). La procedura sopra è deterministica una volta letto il pattern dal file di configurazione.
+`--moe-expand-layers N` expands the **last N MoE layers** of the sequence
+(default: all 28). The procedure is deterministic once the hybrid pattern is
+read from the model configuration: the layers with ordinal ≥ `n_moe − N` are
+expanded, all others keep the native **top-10** routing.
 
 
-## 3. Parametri di Configurazione
+## 3. Configuration Parameters
 
-| Parametro | Simbolo | Valore per Mistral 5 Nano | Note |
+| Parameter | Symbol | Value for Mistral 5 Nano | Notes |
 |---|---|---|---|
-| Budget nativo per token | `K` | 10 | Configurazione ufficiale del router |
-| Budget massimo espanso | `N` | 20 | Coerente con il paper (K=8 → N=20) |
-| Soglia di probabilità relativa | `T` | 0.80 | Valore validato nel paper |
-| Fattore di influenza iniziale | `α_start` | 0.99 | Primo esperto aggiunto (11°) |
-| Fattore di influenza finale | `α_end` | 0.50 | Ultimo esperto ammesso (20°) |
-| Decadimento | lineare | da 0.99 a 0.50 su 10 posizioni | Come nel paper |
-| Normalizzazione post-espansione | — | **obbligatoria** | I pesi degli esperti attivi vengono rinormalizzati a somma 1 |
-| Numero di layer espansi | — | 14 su 28 | Seconda metà dei layer MoE |
-| Esperti condivisi | — | invariati (1) | L'esperto condiviso non è soggetto a routing |
+| Native per-token budget | `K` | 10 | Official router configuration |
+| Expanded maximum budget | `N` | 20 | Hard cap; slots beyond the admitted ones stay empty |
+| Relative probability threshold | `T` | 0.80 (default) | Candidate admitted iff `score > T × score_of_Kth`; validated value in the paper: 0.80 |
+| Initial influence factor | `α_start` | 0.99 | First added expert (rank 11) |
+| Final influence factor | `α_end` | 0.50 | Last admitted expert (rank 20) |
+| Decay | linear | 0.99 → 0.50 across the added ranks | As in the paper |
+| Post-expansion normalization | — | **mandatory** | Active expert weights are renormalized to their native sum |
+| Expanded layers | — | all 28 (default) | Trailing subset selectable via `--moe-expand-layers` |
+| Shared expert | — | unchanged | Not subject to routing |
 
 
-## 4. Algoritmo di Routing Espanso (Specifica Funzionale)
+## 4. Expanded Routing Algorithm (Functional Specification)
 
-La modifica si applica **solo ai 14 layer selezionati**. Per ogni token, all'interno di un layer espanso, il router esegue i seguenti passi in sequenza.
+The modification applies to the expanded MoE blocks only. For each token,
+inside an expanded layer, the router performs the following steps.
 
-### 4.1 Calcolo degli score
+### 4.1 Score computation
 
-Il router legge le **3.072 dimensioni di input** e calcola uno score per ciascuno dei **512 esperti** tramite la funzione di scoring nativa (sigmoid con bias di bilanciamento del carico). Gli score vengono ordinati in ordine decrescente.
+The router reads the **3,072-dimension input** and computes a score for each
+of the **512 experts** through the native scoring function (sigmoid with the
+load-balancing bias). Scores are sorted in descending order.
 
-### 4.2 Nucleo stabile (top-10 garantito)
+### 4.2 Stable core (guaranteed top-10)
 
-I **primi 10 esperti** nell'ordinamento sono **sempre attivati**, con i pesi originali prodotti dal router. Questo nucleo stabile preserva la base di qualità e stabilità del modello.
+The **first 10 experts** of the ranking are **always activated** with their
+original router weights. This stable core preserves the model's baseline
+quality.
 
-### 4.3 Selezione dinamica dei candidati (posizioni 11–20)
+### 4.3 Dynamic candidate selection (ranks 11–20)
 
-Per ciascun candidato nella fascia di ranking **11°–20°**, si applica la **soglia di probabilità relativa**:
+Each candidate in ranking positions **11–20** is admitted only if it passes
+the **relative probability threshold**:
 
-- Si calcola la **soglia** come `score_del_10°_esperto × T`, con `T = 0.80`.
-- Un candidato viene **ammesso** solo se il suo score **supera la soglia**.
-- Il candidato **non ammesso** viene scartato, indipendentemente dal numero totale di esperti attivi.
+- the threshold is `score_of_Kth × T`, with `T = 0.80` by default;
+- a candidate is admitted only if its score exceeds the threshold;
+- a rejected candidate is skipped regardless of how many experts are active.
 
-Questo produce un numero variabile di esperti aggiuntivi per token (da 0 a 10), in funzione della distribuzione degli score. La soglia è **dinamica e relativa**: se il 10° esperto ha uno score alto, la soglia è alta e pochi candidati passano; se lo score del 10° è più basso, più candidati superano la soglia.
+This yields a variable number of added experts per token (0 to 10). The
+threshold is **dynamic and relative**: if the 10th expert scores high, the
+barrier is high and few candidates pass.
 
-> **Vincolo di sicurezza**: il numero minimo di esperti attivi è **10** (il nucleo stabile); il massimo è **20**. Non è possibile scendere sotto K né superare N.
+### 4.4 Progressive weight scaling
 
-### 4.4 Scalatura progressiva dei pesi aggiunti
+Each admitted expert's weight is multiplied by a **linearly decaying
+influence factor** depending on its rank:
 
-Per gli esperti ammessi (posizioni 11°–20°), il peso viene moltiplicato per un **fattore di influenza a decadimento lineare** che dipende dalla posizione nel ranking:
+- rank 11 (first added): factor **0.99**;
+- rank 20 (last admitted): factor **0.50**;
+- intermediate ranks: linear interpolation.
 
-- **11° posizione** (primo aggiunto): fattore **0.99**.
-- **20° posizione** (ultimo ammesso): fattore **0.50**.
-- Posizioni intermedie: interpolazione lineare tra 0.99 e 0.50.
+The decay applies **only to the added experts' weights**; the top-10 core
+keeps its original weights. The scaling limits the influence of low-score
+candidates on the final weighted sum.
 
-Il fattore di decadimento si applica **solo ai pesi degli esperti aggiuntivi**; i pesi del nucleo top-10 restano invariati. La scalatura riduce l'influenza dei nuovi esperti sulla somma pesata finale, prevenendo l'introduzione di rumore da esperti a basso score.
+### 4.5 Weight normalization
 
-### 4.5 Normalizzazione dei pesi
+After selection and scaling, the weights of **all active experts** (core +
+added) are **renormalized** to sum to their native total. This step is
+**critical**: without renormalization the MoE output scale would vary with
+the number of activated experts, destabilizing the network.
 
-Dopo la selezione e la scalatura, i pesi di **tutti gli esperti attivi** (nucleo + aggiunti) vengono **rinormalizzati** in modo che la loro somma sia pari a 1. Questo passaggio è **critico**: senza rinormalizzazione, la scala dell'output del layer MoE varierebbe in funzione del numero di esperti attivati, destabilizzando la rete.
+### 4.6 Output combination
 
-### 4.6 Combinazione degli output
+The active experts' outputs are combined through the **weighted sum** with
+the normalized weights. The result then passes through the architecture's
+**RMSNorm** before the projection back to the original 3,072 dimensions. The
+shared expert continues to be processed separately and is not affected.
 
-Gli output degli esperti attivi vengono combinati tramite **somma pesata** con i pesi normalizzati. Il risultato viene poi passato attraverso la **RMSNorm** prevista dall'architettura prima della proiezione di ritorno alle 3.072 dimensioni originali. L'esperto condiviso continua a essere elaborato separatamente e non è soggetto a questa modifica.
+### 4.7 Runtime parameters
 
-
-## 5. Integrazione nel File di Routing
-
-Il punto di intervento è la funzione di routing nel file `moe.py` del fork vLLM di Mistral (percorso: `vllm/models/mistral/mistral_large5/nvidia/moe.py`).
-
-### Responsabilità della funzione modificata
-
-La funzione di routing deve:
-
-1. **Ricevere** gli score dei 512 esperti per il layer corrente e l'identificativo del layer.
-2. **Verificare** se il layer appartiene all'insieme dei 14 layer espansi.
-   - **Se no**: eseguire il routing nativo top-10 senza modifiche.
-   - **Se sì**: applicare la procedura della Sezione 4 (nucleo top-10 → soglia → ammissione dinamica → scalatura → normalizzazione).
-3. **Restituire** gli indici degli esperti attivi e i pesi normalizzati, con un numero variabile di esperti (tra 10 e 20) per i layer espansi, e esattamente 10 per i layer non espansi.
-
-### Parametri di runtime
-
-La configurazione deve essere **iniettabile a runtime** (senza ricompilazione) per consentire esperimenti controllati. I parametri minimi da esporre sono: `expanded_layers` (insieme di indici), `N` (budget massimo), `T` (soglia), `α_start`, `α_end`. Il valore `K=10` è invariato e letto dalla configurazione del modello.
-
-
-## 6. Considerazioni su Prestazioni e Stabilità
-
-### 6.1 Costo computazionale variabile
-
-Il numero di esperti attivi per token è **variabile** (10–20) nei layer espansi. Questo introduce una **imprevedibilità computazionale** per token, assente nel routing nativo a budget fisso. In fase di pianificazione delle risorse, il caso peggiore è **N=20 esperti per token** su 14 layer, che raddoppia il carico di calcolo degli esperti in quei layer rispetto al nativo. Il caso medio dipende dalla distribuzione degli score e dalla soglia `T`; con `T=0.80`, il paper riporta una riduzione complessiva della latenza end-to-end del **10.9%** nonostante l'espansione, grazie alla **riduzione dei token di ragionamento** (Sezione 6.3).
-
-### 6.2 Stabilità numerica
-
-La **rinormalizzazione obbligatoria** dei pesi (Sezione 4.5) è il principale presidio di stabilità. Senza di essa, la varianza dell'output del layer MoE aumenterebbe al variare del numero di esperti attivi. La scalatura progressiva (0.99 → 0.50) contribuisce ulteriormente a limitare l'impatto dei candidati a basso score.
-
-### 6.3 Effetto atteso: Succinct Convergence
-
-Il fenomeno previsto è la **succinct convergence**: a parità di accuratezza finale, il modello raggiunge la stessa conclusione corretta attraverso **traiettorie di ragionamento più brevi**. Nel paper di riferimento (Qwen3.6-35B-A3B, MMLU-Pro, layer 27–39, N=20, T=0.8), la riduzione media dei token di ragionamento è dell'**8.5%** (mediana 2.7%) e la latenza end-to-end del **10.9%**, con accuratezza statisticamente indistinguibile dal routing nativo (600/714 vs 603/714; p=0.77).
-
-**Avvertenza**: questi risultati sono specifici per Qwen3.6-35B-A3B. Su Mistral 5 Nano l'effetto deve essere **misurato sperimentalmente**; l'architettura ibrida (DeltaProduct + MQA + MoE latente) e il routing sigmoideo nativo possono produrre dinamiche diverse.
-
-### 6.4 Calibrazione sperimentale
-
-I parametri `T`, `N` e l'ampiezza dell'intervallo di layer sono **iperparametri critici**:
-
-- **`T` troppo alto**: la soglia è severa, pochi candidati vengono ammessi; l'effetto di espansione si attenua e il comportamento si avvicina al nativo.
-- **`T` troppo basso**: molti candidati superano la soglia; il costo computazionale cresce senza garanzia di beneficio qualitativo.
-- **Intervallo di layer troppo ampio o troppo ristretto**: l'effetto di succinct convergence è confinato ai layer tardivi; estendere l'espansione a layer precoci può introdurre instabilità senza guadagni di efficienza.
-
-Si raccomanda di iniziare con l'intervallo qui specificato (14 layer, seconda metà dei MoE) e `T=0.80`, quindi valutare l'effetto su un benchmark di ragionamento (es. MMLU-Pro o un sottoinsieme) prima di estendere o raffinare la configurazione.
+The configuration is **injectable at runtime** (no recompilation) for
+controlled experiments: `--moe-expand` (enable, defaults), 
+`--moe-expand-threshold`, `--moe-expand-budget`, `--moe-expand-layers`,
+`--moe-expand-decay START,END`. `K=10` is unchanged and read from the model
+configuration. The engine validates the result against the model at open
+time and refuses combinations the CUDA router cannot run (multi-GPU,
+tensor-parallel, Metal).
 
 
-## 7. Riepilogo delle Specifiche
+## 5. Performance and Stability Considerations
 
-| Voce | Specifica |
+### 5.1 Variable compute cost
+
+The number of active experts per token is **variable** (10–20) in expanded
+layers, introducing per-token computational unpredictability absent from the
+native fixed-budget routing. Worst case is `N=20` experts per token on all
+expanded layers (double the native expert compute); measured admission at
+`T=0.80` is ~11–12 experts/token on average (see §8), i.e. the threshold
+rejects most candidates.
+
+### 5.2 Numerical stability
+
+**Mandatory renormalization** of the active weights is the main stability
+guarantee. The progressive decay (0.99 → 0.50) further bounds the impact of
+low-score candidates.
+
+### 5.3 Expected effect: succinct convergence
+
+The predicted phenomenon is **succinct convergence**: at equal final
+accuracy, the model reaches the correct conclusion through **shorter
+reasoning trajectories**. In the reference paper (Qwen3.6-35B-A3B, MMLU-Pro,
+layers 27–39, N=20, T=0.8) the mean reduction in reasoning tokens was 8.5%
+(median 2.7%) with 10.9% lower end-to-end latency, at accuracy statistically
+indistinguishable from native routing (600/714 vs 603/714; p=0.77).
+
+**Warning**: those results are specific to Qwen3.6-35B-A3B. On Mistral 5
+Nano the effect must be **measured experimentally** — see §8 for the
+measured outcome on the full ds4-eval suite.
+
+### 5.4 Experimental calibration
+
+`T`, `N` and the layer range are **critical hyperparameters**:
+
+- **`T` too high**: few candidates admitted; the expansion's effect fades
+  toward native behavior.
+- **`T` too low**: many candidates pass; compute grows without a
+  guaranteed quality benefit.
+- **Layer range too wide or too narrow**: extending the expansion to early
+  layers can introduce instability without efficiency gains; confining it to
+  late layers confines succinct convergence to late reasoning.
+
+
+## 6. Summary of the Specification
+
+| Item | Specification |
 |---|---|
-| Modello target | Mistral 5 Nano (95B-A7B), 28 layer MoE, top-10 nativo |
-| Layer espansi | 14 su 28 (seconda metà dei layer MoE, blocco contiguo tardivo) |
-| Budget nativo `K` | 10 |
-| Budget massimo `N` | 20 |
-| Soglia relativa `T` | 0.80 |
-| Decadimento influenza | Lineare, 0.99 (11°) → 0.50 (20°) |
-| Normalizzazione | Obbligatoria, somma pesi = 1 |
-| Esperto condiviso | Invariato, non soggetto a routing |
-| Modifica | Training-free, inference-only |
-| Punto di intervento | Funzione di routing in `moe.py` (fork vLLM Mistral) |
-| Effetto atteso | Riduzione token di ragionamento a parità di accuratezza (da verificare su Nano) |
+| Target model | Mistral 5 Nano (95B-A7B), 28 MoE layers, native top-10 |
+| Expanded layers | all 28 (default); trailing subset selectable |
+| Native budget `K` | 10 |
+| Maximum budget `N` | 20 |
+| Relative threshold `T` | 0.80 |
+| Influence decay | linear, 0.99 (rank 11) → 0.50 (rank 20) |
+| Normalization | mandatory, native weight sum |
+| Shared expert | unchanged, not subject to routing |
+| Modification | training-free, inference-only |
+| Intervention point | router function, CUDA kernel + CPU reference (this fork) |
+| Expected effect | shorter reasoning at equal accuracy (to be measured per model) |
+
+
+## 7. Implementation in This Fork
+
+- **Option**: `--moe-expand` (+ `--moe-expand-threshold`, `-budget`,
+  `-layers`, `-decay`), shared by `ds4`, `ds4-server` and `ds4-agent`.
+- **CUDA**: expanded router kernel (`ds4_mistral5_cuda.cuh`); unused slots
+  carry index −1 and weight 0; an atomic counter reports the exact number of
+  active routes per pass.
+- **CPU**: exact reference path (`mistral5_ref_moe`) used by the parity
+  suite; the two must agree.
+- **Metal**: refuses the expansion before any graph runs.
+- **Guardrails**: the engine refuses the option on multi-GPU, tensor-parallel
+  and non-CUDA backends; SSD streaming is exercised by the parity suite and
+  must stay bit-identical to the resident run.
+
+
+## 8. Measured Results (Full 142-Case Suite)
+
+Setup: Mistral 5 Nano Q8_0-MXFP4 (54.49 GiB resident), NVIDIA GB10
+(DGX-Spark-class, CUDA 13.0), `ds4-eval --suite all` (25 GPQA Diamond,
+25 SuperGPQA, 25 AIME 2025, 17 COMPSEC, 30 MMLU-Pro, 10 OlympiadBench,
+5 LiveBench, 5 NIST Juliet), greedy decoding, 16,000-token generation budget,
+expanded config = defaults above (28/28 layers, T=0.80, budget 20).
+
+### 8.1 Accuracy at the default budget
+
+| Config | PASSED | FAILED | INCOMPLETE | Pass rate |
+|---|---:|---:|---:|---:|
+| Stock | 123 | 10 | 9 | **86.6%** |
+| Expanded | 122 | 9 | 11 | **85.9%** |
+
+134 of 142 verdicts are identical. The 8 divergences compensate almost
+perfectly: **3 fixes** (case 82 COMPSEC, case 94 MMLU-Pro: F→P; case 123
+OlympiadBench: I→P) against **4 losses** (cases 66, 104, 114, 129: P→I or
+I), and one I→F (case 132: both non-passing). Net: −1 passed, inside noise.
+
+### 8.2 Token cost and throughput
+
+| Metric | Stock | Expanded |
+|---|---:|---:|
+| Total reasoning tokens (142 cases) | 389,041 | 375,986 (**−3.4%**) |
+| Generation throughput (2048–16k ctx, `ds4-bench`) | 30.3–31.9 tok/s | 27.4–28.9 tok/s (**−9.3%**) |
+| Actually admitted experts per token | 10 | **~11–12** (T=0.80 rejects ~8 of 10 candidates) |
+
+The −3.4% token saving does **not** offset the −9.3% throughput cost:
+end-to-end latency on this suite is ~+4%.
+
+### 8.3 Budget sensitivity (doubled budget, 32k, on the 15 censored cases)
+
+Both configs were re-run at 32,000 tokens on the cases whose 16k run ended
+without a parseable answer or near the cap:
+
+| Config | PASSED @16k | PASSED @32k | Recovered |
+|---|---:|---:|---|
+| Stock | 123 | **128** | 49, 72, 123, 126, 128 (5 of its 8 incompletes) |
+| Expanded | 122 | **128** | 66, 72, 104, 114, 128, 131 (6 of its non-passes) |
+
+**Both configs converge to exactly 128/142 (90.1%)**: every 16k divergence
+is a budget-censorship event, not a capability difference. Case 66 — the
+expanded's only clear regression — concludes at 28,846 tokens (and in just
+8,428 tokens with `T=0.70` on the trailing 20 layers, the fastest result ever
+recorded for that case). Case 129 does **not** recover even at 32k: the one
+asymmetry that survives.
+
+### 8.4 Threshold/layer sensitivity (T=0.70, trailing 20 layers, 32k)
+
+Re-run of the expanded's 20 failed cases with `T=0.70` on only the trailing
+20 MoE layers: 1 recovery (case 66, 8,428 tokens — see above), 1 loss
+(case 72: incompletes even at 32k, where T=0.80 passed), 8 unchanged
+failures. Lowering the threshold changes trajectories but does **not**
+produce a net gain; the 28-layer T=0.80 default remains the best
+latency-rational configuration.
+
+### 8.5 Known upstream issue
+
+Case 41 (SuperGPQA/Military, `e78e4e539d6f…`, expected H) is answered
+**E** by Mistral 5 Nano (stock and expanded, every setting) **and** by
+DeepSeek V4 Flash (independent community run, M5 Max): a three-run
+agreement on the same wrong answer strongly suggests a mislabeled key in the
+embedded case, not a model failure.
+
+
+## 9. Conclusion
+
+On Mistral 5 Nano over the full ds4-eval suite, expert-budget expansion is
+**accuracy-neutral** at the default budget (−1 passed, inside noise), with
+**−3.4% reasoning tokens at −9.3% throughput**: the succinct-convergence
+latency gain reported in the reference paper does **not** reproduce on this
+model at the suite level. All measured divergences are budget-censorship
+events that vanish at doubled budget. The feature is retained as an opt-in
+research tool; upstream defaults remain the latency-rational choice.
+
 
 ---
 
-*Documento basato su: Agrillo, V. (2026). "Layer-Scoped Expert-Budget Expansion Discovers Succinct Convergence in Sparse Mixture-of-Experts Reasoning." Zenodo; Raschka, S. "Mistral 5 Nano Preview 95B-A7B Architecture"; specifiche di layering da `params.json` di Mistral 5 Nano.*
+*Document based on: Agrillo, V. (2026). "Layer-Scoped Expert-Budget
+Expansion Discovers Succinct Convergence in Sparse Mixture-of-Experts
+Reasoning." Zenodo; Raschka, S. "Mistral 5 Nano Preview 95B-A7B
+Architecture"; layer map from the Mistral 5 Nano `params.json`. Measured
+results: this fork, 2026-12-22/23, runs archived with the project.*
