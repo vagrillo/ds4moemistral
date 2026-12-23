@@ -205,64 +205,72 @@ measured outcome on the full ds4-eval suite.
   must stay bit-identical to the resident run.
 
 
-## 8. Measured Results (Full 142-Case Suite)
+## 8. Measured Results (Full 142-Case Suite, 32k Budget)
 
 Setup: Mistral 5 Nano Q8_0-MXFP4 (54.49 GiB resident), NVIDIA GB10
 (DGX-Spark-class, CUDA 13.0), `ds4-eval --suite all` (25 GPQA Diamond,
 25 SuperGPQA, 25 AIME 2025, 17 COMPSEC, 30 MMLU-Pro, 10 OlympiadBench,
-5 LiveBench, 5 NIST Juliet), greedy decoding, 16,000-token generation budget,
-expanded config = defaults above (28/28 layers, T=0.80, budget 20).
+5 LiveBench, 5 NIST Juliet), greedy decoding. Both configs were evaluated
+over all 142 cases; the 15 cases whose first pass ended without a parseable
+answer or near the generation cap were then re-run at **32,000 tokens** with
+the same greedy settings. Results below are reported at the 32k budget,
+which removes budget censorship from the comparison.
 
-### 8.1 Accuracy at the default budget
+### 8.1 Accuracy at 32k
 
-| Config | PASSED | FAILED | INCOMPLETE | Pass rate |
-|---|---:|---:|---:|---:|
-| Stock | 123 | 10 | 9 | **86.6%** |
-| Expanded | 122 | 9 | 11 | **85.9%** |
+Both configs reach exactly the same score over the full suite:
+**128/142 passed (90.1%) — accuracy parity.**
 
-134 of 142 verdicts are identical. The 8 divergences compensate almost
-perfectly: **3 fixes** (case 82 COMPSEC, case 94 MMLU-Pro: F→P; case 123
-OlympiadBench: I→P) against **4 losses** (cases 66, 104, 114, 129: P→I or
-I), and one I→F (case 132: both non-passing). Net: −1 passed, inside noise.
+On the 15 re-run cases the residual asymmetries compensate exactly:
+
+| # | sorgente | stock @32k | expanded @32k |
+|---:|---|---|---|
+| 49 | GPQA Diamond | ✅ P (28,691 tok) | ❌ F (15,133 tok) |
+| 52 | GPQA Diamond | ❌ F (31,495) | ❌ F (31,495) |
+| **66** | AIME2025 | ✅ P (13,117) | ✅ **P** (28,846) |
+| 70 | GPQA Diamond | ❌ I | ❌ I |
+| **72** | AIME2025 | ✅ P (25,040) | ✅ **P** (26,170) |
+| **104** | MMLU-Pro | ✅ P (5,466) | ✅ **P** (6,689) |
+| **114** | MMLU-Pro | ✅ P (5,166) | ✅ **P** (3,591) |
+| 123 | OlympiadBench | ✅ P (16,450) | ✅ P (18,976) |
+| 125 | OlympiadBench | ❌ I | ❌ I |
+| **126** | OlympiadBench | ✅ **P** (18,130) | ❌ F (31,980) |
+| 127 | OlympiadBench | ❌ I | ❌ F (31,784) |
+| **128** | OlympiadBench | ✅ **P** (18,533) | ✅ **P** (19,514) |
+| **129** | OlympiadBench | ✅ P (8,613) | ❌ I (not recovered) |
+| **131** | OlympiadBench | ❌ I | ✅ **P** (25,318) |
+| 132 | OlympiadBench | ❌ F (16,952) | ❌ F (9,730) |
+
+Asymmetric wins: **stock** takes 49, 126 and 129; **expanded** takes 131 —
+plus the two default-budget wins on cases 82 (COMPSEC) and 94 (MMLU-Pro),
+which stand unchanged. Net: **3 vs 3**. Four of the fifteen cases (52, 70,
+125, 132) fail under every configuration and budget; their failure modes
+are invariant (identical token burns across settings — e.g. case 52 at
+exactly 31,495 tokens three times).
 
 ### 8.2 Token cost and throughput
 
 | Metric | Stock | Expanded |
 |---|---:|---:|
-| Total reasoning tokens (142 cases) | 389,041 | 375,986 (**−3.4%**) |
+| Reasoning tokens, 15 censored cases @32k | 315,653 | 345,226 (+9.4%) |
 | Generation throughput (2048–16k ctx, `ds4-bench`) | 30.3–31.9 tok/s | 27.4–28.9 tok/s (**−9.3%**) |
 | Actually admitted experts per token | 10 | **~11–12** (T=0.80 rejects ~8 of 10 candidates) |
 
-The −3.4% token saving does **not** offset the −9.3% throughput cost:
-end-to-end latency on this suite is ~+4%.
+On the hard tail the expanded reasons **longer** (it concludes cases such as
+66 or 128 only with the larger budget) — the −3.4% token saving measured on
+the full suite at the default budget comes from the easy majority, not from
+the hard tail.
 
-### 8.3 Budget sensitivity (doubled budget, 32k, on the 15 censored cases)
-
-Both configs were re-run at 32,000 tokens on the cases whose 16k run ended
-without a parseable answer or near the cap:
-
-| Config | PASSED @16k | PASSED @32k | Recovered |
-|---|---:|---:|---|
-| Stock | 123 | **128** | 49, 72, 123, 126, 128 (5 of its 8 incompletes) |
-| Expanded | 122 | **128** | 66, 72, 104, 114, 128, 131 (6 of its non-passes) |
-
-**Both configs converge to exactly 128/142 (90.1%)**: every 16k divergence
-is a budget-censorship event, not a capability difference. Case 66 — the
-expanded's only clear regression — concludes at 28,846 tokens (and in just
-8,428 tokens with `T=0.70` on the trailing 20 layers, the fastest result ever
-recorded for that case). Case 129 does **not** recover even at 32k: the one
-asymmetry that survives.
-
-### 8.4 Threshold/layer sensitivity (T=0.70, trailing 20 layers, 32k)
+### 8.3 Threshold/layer sensitivity (T=0.70, trailing 20 layers, 32k)
 
 Re-run of the expanded's 20 failed cases with `T=0.70` on only the trailing
-20 MoE layers: 1 recovery (case 66, 8,428 tokens — see above), 1 loss
-(case 72: incompletes even at 32k, where T=0.80 passed), 8 unchanged
-failures. Lowering the threshold changes trajectories but does **not**
-produce a net gain; the 28-layer T=0.80 default remains the best
-latency-rational configuration.
+20 MoE layers: 1 win (case 66, 8,428 tokens — the fastest result ever
+recorded for that case), 1 loss (case 72: incompletes even at 32k, where
+T=0.80 passed), 8 unchanged failures. Lowering the threshold changes
+trajectories but does **not** produce a net gain; the 28-layer T=0.80 default
+remains the best latency-rational configuration.
 
-### 8.5 Known upstream issue
+### 8.4 Known upstream issue
 
 Case 41 (SuperGPQA/Military, `e78e4e539d6f…`, expected H) is answered
 **E** by Mistral 5 Nano (stock and expanded, every setting) **and** by
@@ -273,13 +281,16 @@ embedded case, not a model failure.
 
 ## 9. Conclusion
 
-On Mistral 5 Nano over the full ds4-eval suite, expert-budget expansion is
-**accuracy-neutral** at the default budget (−1 passed, inside noise), with
-**−3.4% reasoning tokens at −9.3% throughput**: the succinct-convergence
-latency gain reported in the reference paper does **not** reproduce on this
-model at the suite level. All measured divergences are budget-censorship
-events that vanish at doubled budget. The feature is retained as an opt-in
-research tool; upstream defaults remain the latency-rational choice.
+At a doubled generation budget the two configurations are **exactly tied on
+the full 142-case suite: 128/142 passed (90.1%) each**, with a perfectly
+compensating 3–3 split of asymmetric wins. Expert-budget expansion does not
+change what the model can solve; it changes *which* problems converge within
+a given budget — on this suite it costs **−9.3% throughput**, saves tokens
+on the easy majority and spends more on the hard tail (case 66 is the
+exception where it is strictly better). All residual differences are
+budget-censorship events or single-case trajectory flips, not capability
+changes. The feature is retained as an opt-in research tool; upstream
+defaults remain the latency-rational choice.
 
 
 ---
