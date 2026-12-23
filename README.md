@@ -11,6 +11,14 @@
 > read [moeexpansion.md](moeexpansion.md) for the design, and
 > `tests/test_mistral5_parity.py` for the parity suite. Everything else tracks
 > upstream [antirez/ds4](https://github.com/antirez/ds4).
+>
+> **Measured A/B** (full 142-case `ds4-eval` suite, Mistral 5 Nano
+> Q8_0-MXFP4, GB10/CUDA, greedy): **accuracy-parity** with upstream defaults —
+> 122 vs 123 passed at the 16k default budget, both configs converge to
+> exactly 128/142 passed at a doubled budget — with −3.4% reasoning tokens at
+> **−9.3% throughput** (~11–12 experts/token actually admitted at T=0.80;
+> wins and losses on individual cases compensate). Retained as an opt-in
+> research tool; the upstream defaults remain the latency-rational choice.
 
 **DwarfStar** aims to be the best way to run a few excellent large
 language models on consumer hardware (that is, hardware that people
